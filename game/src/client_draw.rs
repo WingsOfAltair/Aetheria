@@ -323,7 +323,7 @@ fn title(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     d.textc(vw / 2, vh / 3 + 4, "an online action-RPG engine — 20 Hz authoritative server", 1, rgba(140, 140, 170, 255));
 
     let st = if c.tx.is_empty() && !c.connected {
-        "connecting to ws://localhost:1337 ..."
+        "connecting to wss://backend-aetheria.plancksoft.net/ ..."
     } else {
         "loading characters ..."
     };
