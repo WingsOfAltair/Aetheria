@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_LIST, M_EDIT_TILE};
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+    AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
+    AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::Item;
 
 use crate::events::SimEvent;
@@ -178,7 +180,7 @@ pub struct CharDef {
     pub stats: (u16, u16, u16, u16, u16, u16, u16, u16, u16), // 8 stat slots
 }
 
-/// Screen state: title, creation, selection, or world.
+/// Screen state: login (account gate), title, creation, selection, or world.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scene {
     /// Title screen (logo, new game / load button).
@@ -189,6 +191,9 @@ pub enum Scene {
     Selection,
     /// World game loop.
     World,
+    /// Account login / registration screen — the boot gate. Sign in (or
+    /// register) and the selection screen lists THIS account's characters.
+    Login,
 }
 
 pub struct Client {
@@ -275,6 +280,20 @@ pub struct Client {
     /// Creation-screen slider being dragged (slot: 0 = level, 2..=8 = the
     /// seven stats). None when no slider is held.
     pub slider_drag: Option<u8>,
+    // account state (login screen)
+    pub account_name: String,
+    pub account_pass: String,
+    pub account_confirm: String,
+    /// login screen mode: 0 = sign in, 1 = register
+    pub login_mode: u8,
+    /// focused login field: 0 = username, 1 = password, 2 = confirm
+    pub auth_field: u8,
+    /// last server message shown under the login form
+    pub auth_msg: String,
+    /// account authenticated on this session (gates the selection screen)
+    pub signed_in: bool,
+    /// the signed-in account name (selection screen header)
+    pub signed_in_as: String,
     // UI state
     pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor
     pub sel: i32,
@@ -360,7 +379,15 @@ impl Default for Client {
             ping_t: 0.0,
             ping_sent: 0.0,
             ping_ms: 0.0,
-            scene: Scene::Title,
+            scene: Scene::Login,
+            account_name: String::new(),
+            account_pass: String::new(),
+            account_confirm: String::new(),
+            login_mode: 0,
+            auth_field: 0,
+            auth_msg: String::new(),
+            signed_in: false,
+            signed_in_as: String::new(),
             creation_name_input: String::new(),
             creation_race: 0,
             creation_stats: (50, 50, 50, 50, 50, 50, 50, 50, 50),
@@ -442,7 +469,15 @@ impl Client {
             ping_t: 0.0,
             ping_sent: 0.0,
             ping_ms: 0.0,
-            scene: Scene::Title,
+            scene: Scene::Login,
+            account_name: String::new(),
+            account_pass: String::new(),
+            account_confirm: String::new(),
+            login_mode: 0,
+            auth_field: 0,
+            auth_msg: String::new(),
+            signed_in: false,
+            signed_in_as: String::new(),
             creation_name_input: String::new(),
             creation_race: 0,
             creation_stats: (50, 50, 50, 50, 50, 50, 50, 50, 50),
@@ -578,6 +613,58 @@ impl Client {
         self.selection_chars.clear();
         self.selection_page = 0;
         self.selection_chars_offset = 0;
+    }
+
+    /// Go to the login screen (the account gate): clear the form and the
+    /// session's signed-in state.
+    pub fn go_to_login(&mut self) {
+        self.scene = Scene::Login;
+        self.account_name.clear();
+        self.account_pass.clear();
+        self.account_confirm.clear();
+        self.login_mode = 0;
+        self.auth_field = 0;
+        self.auth_msg.clear();
+        self.signed_in = false;
+        self.signed_in_as.clear();
+        self.selection_chars.clear();
+        self.selection_page = 0;
+        self.selection_chars_offset = 0;
+    }
+
+    /// LOG OUT on the selection screen: tell the server to drop the socket's
+    /// account and return to the login screen.
+    pub fn log_out(&mut self) {
+        self.send_raw(M_LOGOUT, &[]);
+        self.go_to_login();
+    }
+
+    /// Send the sign-in request (M_LOGIN).
+    pub fn send_login(&mut self) {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(&self.account_name, 24);
+        w.strf(&self.account_pass, 32);
+        self.send_raw(M_LOGIN, &w.b);
+    }
+
+    /// Send the sign-up request (M_REGISTER, with the confirm field).
+    pub fn send_register(&mut self) {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(&self.account_name, 24);
+        w.strf(&self.account_pass, 32);
+        w.strf(&self.account_confirm, 32);
+        self.send_raw(M_REGISTER, &w.b);
+    }
+
+    /// ENTER / submit button: sign in or register depending on the mode tab.
+    pub fn submit_login(&mut self) {
+        if self.login_mode == 1 {
+            self.send_register();
+        } else {
+            self.send_login();
+        }
     }
 
     /// Confirm character creation (send to server).
@@ -790,6 +877,11 @@ impl Client {
         // If we're on the title screen, send a creation request instead of a plain HELLO.
         // If we're in the world, send a normal HELLO.
         match self.scene {
+            Scene::Login => {
+                // Boot gate: the login screen owns the first send — the user
+                // types credentials and hits ENTER (or clicks SIGN IN /
+                // REGISTER). Nothing to send on socket open.
+            }
             Scene::Title => {
                 // Send a creation request. The server will respond with M_FULL frames.
                 self.send_create_char();
@@ -897,6 +989,13 @@ impl Client {
                 let mut r = R::new(p);
                 self.kicked = r.strf(64);
                 self.connected = false;
+                // The kick ended the session: drop the auth state so the
+                // reconnecting client lands on the login gate — the boot
+                // push M_CREA_LIST won't flip a signed-out client into
+                // Selection (see the M_CREA_LIST scene gate).
+                self.scene = Scene::Login;
+                self.signed_in = false;
+                self.signed_in_as.clear();
             }
             M_PING => {
                 if self.ping_sent > 0.0 {
@@ -907,15 +1006,63 @@ impl Client {
                 // Character creation complete — transition to world.
                 self.scene = Scene::World;
             }
+            M_AUTH_RESULT=> {
+                // Account gate verdict: ok flips signed_in and pulls this
+                // account's character list; a failure shows the message under
+                // the form and jumps to the field the error is about.
+                self.apply_auth_result(p);
+            }
             M_CREA_LIST => {
-                // Character selection list — parse and store. The list is the
-                // hub screen: boot requests it right after the socket opens,
-                // so land on the selection scene when it arrives (delete
-                // refreshes land here too).
+                // Character selection list — parse and store. Gate: the server
+                // pushes one the moment the socket opens (legacy list) while
+                // the client still sits on the login screen, so an
+                // unauthenticated list is stored but does NOT flip the scene;
+                // the post-auth list (signed_in) does, along with delete
+                // refreshes on the selection screen.
                 self.apply_creation_full(p);
-                self.scene = Scene::Selection;
+                if self.scene != Scene::Login || self.signed_in {
+                    self.scene = Scene::Selection;
+                }
             }
             _ => {}
+        }
+    }
+
+    fn apply_auth_result(&mut self, p: &[u8]) {
+        let mut r = R::new(p);
+        let _sub = r.u8();
+        let ok = r.u8();
+        let code = r.u8();
+        let user = r.strf(24);
+        let msg = r.strf(48);
+        self.auth_msg = if msg.is_empty() {
+            match code {
+                AUTH_OK => String::new(),
+                AUTH_TAKEN => "that username is taken".into(),
+                AUTH_NO_ACCOUNT => "no such account".into(),
+                AUTH_BAD_PASSWORD => "wrong password".into(),
+                AUTH_PASSWORD_SHORT => "password: 4+ chars".into(),
+                AUTH_CONFIRM_MISMATCH => "passwords do not match".into(),
+                AUTH_BAD_NAME => "username: 3-20 chars [A-Z0-9-_]".into(),
+                AUTH_NO_DB => "server has no database".into(),
+                _ => "authentication failed".into(),
+            }
+        } else {
+            msg
+        };
+        if ok != 0 {
+            self.signed_in = true;
+            self.signed_in_as = user;
+            self.account_name.clear();
+            self.account_pass.clear();
+            self.account_confirm.clear();
+            self.auth_field = 0;
+            // Pull THIS account's character list; M_CREA_LIST flips the scene.
+            self.send_select_chars();
+        } else {
+            self.signed_in = false;
+            // jump to the field the error is about
+            self.auth_field = if code == AUTH_BAD_PASSWORD { 1 } else { 0 };
         }
     }
 

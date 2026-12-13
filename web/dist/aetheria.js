@@ -32,7 +32,7 @@ const KEY_MAP = {
   KeyQ: 113, KeyR: 114, KeyT: 116, KeyY: 121,
   Digit1: 49, Digit2: 50, Digit3: 51,
   ArrowUp: 200, ArrowDown: 201, ArrowLeft: 202, ArrowRight: 203,
-  F9: 204, Escape: 27, Enter: 13,
+  F9: 204, Escape: 27, Enter: 13, Tab: 9,
 };
 
 window.addEventListener("keydown", (e) => {

@@ -96,6 +96,7 @@ pub fn saves_to_items(v: &[ItemSave]) -> Vec<Item> {
 #[derive(Clone, Debug)]
 pub struct CharSave {
     pub world: String,
+    pub owner: String,
     pub name: String,
     pub cls: u32,
     pub level: u32,
@@ -116,6 +117,7 @@ impl Default for CharSave {
     fn default() -> Self {
         CharSave {
             world: String::new(),
+            owner: String::new(),
             name: String::new(),
             cls: 0,
             level: 1,
@@ -136,6 +138,7 @@ impl Default for CharSave {
 pub fn player_to_save(p: &Player) -> CharSave {
     CharSave {
         world: String::new(), // filled in by the SaveSystem
+        owner: String::new(), // resolved at save time (account claim)
         name: p.name.clone(),
         cls: p.cls,
         level: p.level,
@@ -171,7 +174,13 @@ const SCHEMA: &[&str] = &[
         world TEXT NOT NULL, name TEXT NOT NULL,
         cls INTEGER, level INTEGER, xp INTEGER, gold INTEGER, tier INTEGER, gm INTEGER,
         rz REAL, rx REAL, ry REAL, last_seen INTEGER,
+        owner TEXT DEFAULT '',
         PRIMARY KEY(world, name))",
+    "CREATE TABLE IF NOT EXISTS accounts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        salt TEXT NOT NULL, hash TEXT NOT NULL,
+        created INTEGER)",
     "CREATE TABLE IF NOT EXISTS char_inv(
         world TEXT, name TEXT, idx INTEGER, key TEXT, iname TEXT,
         kind INTEGER, slot INTEGER, rarity INTEGER, count INTEGER,
@@ -203,6 +212,44 @@ fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// One account row: username, salt bytes and the salted password hash.
+#[derive(Clone, Debug)]
+pub struct AccountRec {
+    pub name: String,
+    pub salt: Vec<u8>,
+    pub hash: String,
+}
+
+/// Salted password hash — FNV-1a over salt||password, then 1000 mixing
+/// rounds. Deterministic, std-only, no table constants: plenty for a local
+/// game server's account gate (the salt keeps identical passwords from
+/// hashing alike, and plaintext never touches the database).
+pub fn hash_password(salt: &[u8], pass: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in salt.iter().chain(pass.iter()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0143);
+    }
+    for i in 1..=1000u64 {
+        h = (h ^ i).wrapping_mul(0x0000_0100_0143);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 27;
+    }
+    format!("{:016x}", h)
+}
+
+fn hex_encode(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    s.as_bytes()
+        .chunks(2)
+        .filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+        .collect()
+}
+
 pub struct SaveSystem {
     db: Db,
     pub world: String,
@@ -219,6 +266,12 @@ impl SaveSystem {
         for stmt in SCHEMA {
             db.execute(stmt)?;
         }
+        // legacy DBs predate the account system: characters had no owner
+        // column — add it (existing rows become '').
+        let cols = db.query("PRAGMA table_info('characters')")?;
+        if !cols.iter().any(|r| r.get(1).as_str() == "owner") {
+            db.execute("ALTER TABLE characters ADD COLUMN owner TEXT DEFAULT ''")?;
+        }
         Ok(SaveSystem { db, world: world.to_string() })
     }
 
@@ -231,13 +284,20 @@ impl SaveSystem {
         let w = &self.world;
         let n = &cs.name;
         let db = &self.db;
+        // Owner resolution: an explicit CharSave.owner wins; otherwise keep
+        // whatever the row already had (the DELETE+INSERT cycle would drop it).
+        let owner = if !cs.owner.is_empty() {
+            cs.owner.clone()
+        } else {
+            self.owner_of(n).unwrap_or_default()
+        };
 
         db.exec(
             "DELETE FROM characters WHERE world=? AND name=?",
             &[Value::Text(w.clone()), Value::Text(n.clone())],
         )?;
         db.exec(
-            "INSERT INTO characters(world,name,cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO characters(world,name,cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
                 Value::Text(w.clone()),
                 Value::Text(n.clone()),
@@ -251,6 +311,7 @@ impl SaveSystem {
                 Value::Real(cs.respawn[1] as f64),
                 Value::Real(cs.respawn[2] as f64),
                 Value::Int(cs.last_seen),
+                Value::Text(owner),
             ],
         )?;
 
@@ -295,7 +356,7 @@ impl SaveSystem {
         let w = &self.world;
         let db = &self.db;
         let row = db.exec(
-            "SELECT cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen FROM characters WHERE world=? AND name=?",
+            "SELECT cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen,owner FROM characters WHERE world=? AND name=?",
             &[Value::Text(w.clone()), Value::Text(name.to_string())],
         )?;
         let Some(r) = row else { return Ok(None) };
@@ -314,6 +375,7 @@ impl SaveSystem {
             chest: Vec::new(),
             quests: Vec::new(),
             last_seen: r.get(9).as_i64(),
+            owner: r.get(10).as_str(),
         };
 
         let sql = &format!(
@@ -358,6 +420,87 @@ impl SaveSystem {
             out.push((r.get(0).as_str(), r.get(1).as_i64() as u32, r.get(2).as_i64() as u32, r.get(3).as_i64()));
         }
         Ok(out)
+    }
+
+    /// (name, class, level, last_seen) for characters owned by an account —
+    /// the selection screen behind the login/registration gate lists only these.
+    pub fn list_for_owner(&self, owner: &str) -> Result<Vec<(String, u32, u32, i64)>, String> {
+        let sql = format!(
+            "SELECT name,cls,level,last_seen FROM characters WHERE world={} AND owner={} ORDER BY name",
+            q(&self.world), q(owner)
+        );
+        let mut out = Vec::new();
+        for r in self.db.query(&sql)? {
+            out.push((r.get(0).as_str(), r.get(1).as_i64() as u32, r.get(2).as_i64() as u32, r.get(3).as_i64()));
+        }
+        Ok(out)
+    }
+
+    /// Attribute a character to an account ("" = unowned legacy character).
+    pub fn set_owner(&self, name: &str, owner: &str) {
+        let _ = self.db.exec(
+            "UPDATE characters SET owner=? WHERE world=? AND name=?",
+            &[Value::Text(owner.to_string()), Value::Text(self.world.clone()), Value::Text(name.to_string())],
+        );
+    }
+
+    /// The account owning a saved character (None = never played; "" = unowned).
+    pub fn owner_of(&self, name: &str) -> Option<String> {
+        let r = self.db.exec(
+            "SELECT owner FROM characters WHERE world=? AND name=?",
+            &[Value::Text(self.world.clone()), Value::Text(name.to_string())],
+        )
+        .ok()??;
+        Some(r.get(0).as_str())
+    }
+
+    // ----- accounts ----------------------------------------------------------
+
+    /// Look up an account by username (the UNIQUE COLLATE NOCASE constraint
+    /// makes the lookup case-insensitive; the stored spelling is returned).
+    pub fn find_account(&self, name: &str) -> Option<AccountRec> {
+        let rows = self
+            .db
+            .query_exec(
+                "SELECT name,salt,hash FROM accounts WHERE name=?",
+                &[Value::Text(name.to_string())],
+            )
+            .ok()?;
+        let r = rows.into_iter().next()?;
+        Some(AccountRec {
+            name: r.get(0).as_str(),
+            salt: hex_decode(&r.get(1).as_str()),
+            hash: r.get(2).as_str(),
+        })
+    }
+
+    /// Create an account: 16 salt bytes + the salted password hash. None =
+    /// the name is taken or the insert failed.
+    pub fn create_account(&self, name: &str, pass: &[u8]) -> Option<AccountRec> {
+        // xorshift seeded from the clock: salt randomness without a rand crate
+        let mut x = (now() as u64) ^ ((name.len() as u64) << 16) ^ ((pass.len() as u64) << 3) ^ 0x9e37_79b9;
+        x |= 1;
+        let mut salt = vec![0u8; 16];
+        for b in salt.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xff) as u8;
+        }
+        let salt_hex = hex_encode(&salt);
+        let hash = hash_password(&salt, pass);
+        if self.db.exec(
+            "INSERT INTO accounts(name,salt,hash,created) VALUES(?,?,?,?)",
+            &[
+                Value::Text(name.to_string()),
+                Value::Text(salt_hex),
+                Value::Text(hash.clone()),
+                Value::Int(now()),
+            ],
+        ).is_err() {
+            return None;
+        }
+        Some(AccountRec { name: name.to_string(), salt, hash })
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
@@ -427,5 +570,57 @@ fn item_from_row(r: &lf_db::Row) -> ItemSave {
         mana: r.get(14).as_i64() as u32,
         enchant: r.get(15).as_i64() as i32,
         val: r.get(16).as_i64() as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_is_deterministic_and_salted() {
+        let salt = [1u8, 2, 3, 4];
+        let h1 = hash_password(&salt, b"hashdoge");
+        let h2 = hash_password(&salt, b"hashdoge");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 16);
+        // different salt -> different hash
+        assert_ne!(hash_password(&[9u8; 16], b"hashdoge"), h1);
+    }
+
+    #[test]
+    fn accounts_and_owner_round_trip() {
+        let path = std::env::temp_dir().join("lf-save-accounts-test.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_string_lossy().into_owned();
+        let s = SaveSystem::open("w", &p).unwrap();
+        // account: create + case-insensitive lookup + wrong password
+        let acc = s.create_account("Hero", b"s3cret!").unwrap();
+        let found = s.find_account("hero").unwrap();
+        assert_eq!(found.hash, acc.hash);
+        assert_eq!(found.salt, acc.salt);
+        assert_ne!(hash_password(&found.salt, b"wrong"), found.hash);
+        assert!(s.find_account("hero").is_some());
+        // owner: two characters, one claimed, one legacy-unowned
+        let alpha = CharSave { name: "alpha".into(), owner: "hero".into(), ..Default::default() };
+        s.save(&alpha).unwrap();
+        let beta = CharSave { name: "beta".into(), owner: String::new(), ..Default::default() };
+        s.save(&beta).unwrap();
+        assert_eq!(s.owner_of("alpha").unwrap(), "hero");
+        assert_eq!(s.owner_of("beta").unwrap(), "");
+        // claim sticks through a later save (owner kept across the rewrite)
+        s.set_owner("beta", "hero");
+        assert_eq!(s.owner_of("beta").unwrap(), "hero");
+        let mut bare = CharSave { name: "gamma".into(), owner: String::new(), ..Default::default() };
+        s.save(&bare).unwrap();
+        s.set_owner("gamma", "hero");
+        bare.level = 2;
+        s.save(&bare).unwrap(); // resolves the row's owner, keeps 'hero'
+        assert_eq!(s.owner_of("gamma").unwrap(), "hero");
+        // per-account list vs legacy every-character list
+        let names: Vec<String> = s.list_for_owner("hero").unwrap().into_iter().map(|(n, _, _, _)| n).collect();
+        assert_eq!(names, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
+        assert_eq!(s.list().unwrap().len(), 3);
+        let _ = std::fs::remove_file(&path);
     }
 }

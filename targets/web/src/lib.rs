@@ -295,10 +295,11 @@ pub extern "C" fn a_net_set_open(open: u32) {
         if !a.ws_open {
             a.client.connected = false;
         } else {
-            // the selection screen is the hub: request the saved-character
-            // list when the socket opens (boot + every reconnect). M_CREA_LIST
-            // lands on the selection scene client-side, so the web build boots
-            // into character selection without a second round-trip.
+            // Request the saved-character list when the socket opens (boot +
+            // every reconnect). With the account gate the client sits on the
+            // login screen: the reply is stored but does NOT flip the scene
+            // (M_CREA_LIST only flips once signed in), and the post-auth
+            // request lists only the signed-in account's characters.
             a.client.send_select_chars();
         }
     }
@@ -412,7 +413,7 @@ pub extern "C" fn a_scene_to_creation() {
 }
 
 /// Scene switcher for JS glue: `a_scene(kind)` where kind is
-/// 0 = title, 1 = creation, 2 = selection, 3 = world. Mirrors the per-scene
+/// 0 = title, 1 = creation, 2 = selection, 3 = world, 4 = login. Mirrors the per-scene
 /// exports (incl. their creation/selection resets) so the JS layer can drive
 /// the screens without duplicating reset fields.
 #[no_mangle]
@@ -447,10 +448,39 @@ pub extern "C" fn a_scene(kind: i32) {
                 app().client.selection_page = 0;
                 app().client.selection_chars_per_page = 8;
             }
+            4 => {
+                let a = app();
+                a.client.scene = Scene::Login;
+                a.client.account_name.clear();
+                a.client.account_pass.clear();
+                a.client.account_confirm.clear();
+                a.client.login_mode = 0;
+                a.client.auth_field = 0;
+                a.client.auth_msg.clear();
+                a.client.signed_in = false;
+                a.client.signed_in_as.clear();
+            }
             _ => {
                 app().client.scene = Scene::World;
             }
         }
+    }
+}
+
+/// Switch to the login screen (account gate).
+#[no_mangle]
+pub extern "C" fn a_scene_to_login() {
+    unsafe {
+        let a = app();
+        a.client.scene = Scene::Login;
+        a.client.account_name.clear();
+        a.client.account_pass.clear();
+        a.client.account_confirm.clear();
+        a.client.login_mode = 0;
+        a.client.auth_field = 0;
+        a.client.auth_msg.clear();
+        a.client.signed_in = false;
+        a.client.signed_in_as.clear();
     }
 }
 

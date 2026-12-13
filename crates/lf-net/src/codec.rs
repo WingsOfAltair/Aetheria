@@ -51,6 +51,20 @@ pub const M_CREA_SEL: u16 = 41; // c->s (character selection request)
 pub const M_CREA_DONE: u16 = 42; // s->c (character creation complete)
 pub const M_CREA_LIST: u16 = 43; // s->c (list of saved characters)
 pub const M_CREA_DEL: u16 = 44; // c->s (delete a saved character; replies M_CREA_LIST)
+pub const M_LOGIN: u16 = 45; // c->s (account sign-in: u8 sub, user strf(24), pass strf(32))
+pub const M_REGISTER: u16 = 46; // c->s (account sign-up: + confirm strf(32))
+pub const M_AUTH_RESULT: u16 = 47; // s->c (u8 sub, u8 ok, u8 code, user strf(24), msg strf(48))
+pub const M_LOGOUT: u16 = 48; // c->s (clear the socket's account; empty payload)
+
+// Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
+pub const AUTH_OK: u8 = 0; // signed in
+pub const AUTH_TAKEN: u8 = 1; // register: account name already taken
+pub const AUTH_NO_ACCOUNT: u8 = 2; // login: no such account
+pub const AUTH_BAD_PASSWORD: u8 = 3; // login: wrong password
+pub const AUTH_PASSWORD_SHORT: u8 = 4; // password under 4 chars
+pub const AUTH_CONFIRM_MISMATCH: u8 = 5; // register: confirm != password
+pub const AUTH_BAD_NAME: u8 = 6; // username 3..=20 chars, [A-Za-z0-9-_]
+pub const AUTH_NO_DB: u8 = 7; // server persistence off
 
 pub const M_WELCOME: u16 = 100; // s->c (full state blob)
 pub const M_ENT_SPAWN: u16 = 101;

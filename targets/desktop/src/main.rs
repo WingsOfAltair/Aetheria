@@ -194,6 +194,7 @@ fn vk_map(vk: u32) -> Option<u32> {
         0x25 => Some(K_LEFT),
         0x27 => Some(K_RIGHT),
         0x7E => Some(K_F9),
+        0x09 => Some(9), // TAB (login screen field cycle)
         0x0D => Some(13),
         0x1B => Some(K_ESCAPE),
         _ => None,

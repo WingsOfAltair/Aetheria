@@ -156,6 +156,7 @@ pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList)
     // UI scenes are drawn by the shared renderer: desktop blits every scene,
     // the web clears the DIB and lets the DOM screens draw over it.
     match c.scene {
+        Scene::Login => login(c, inp, vw, vh, d),
         Scene::Title => title(c, inp, vw, vh, d),
         Scene::Selection => selection_screen(c, inp, vw, vh, d),
         Scene::Creation => creation_screen(c, inp, vw, vh, d),
@@ -224,6 +225,50 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         }
         Scene::Selection => return,
         Scene::World => {}
+        Scene::Login => {
+            // account form entry: chars go to the focused field
+            for ch in &inp.chars {
+                if *ch == '\t' {
+                    c.auth_field = match c.auth_field {
+                        0 => 1,
+                        1 => if c.login_mode == 1 { 2 } else { 0 },
+                        _ => 0,
+                    };
+                } else {
+                    let max = if c.auth_field == 0 { 20 } else { 32 };
+                    let ok = if c.auth_field == 0 {
+                        ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_'
+                    } else {
+                        ch.is_ascii_graphic()
+                    };
+                    if ok {
+                        match c.auth_field {
+                            0 => { if c.account_name.len() < max { c.account_name.push(*ch); } }
+                            1 => { if c.account_pass.len() < max { c.account_pass.push(*ch); } }
+                            _ => { if c.account_confirm.len() < max { c.account_confirm.push(*ch); } }
+                        }
+                    }
+                }
+            }
+            if inp.backspace {
+                match c.auth_field {
+                    0 => { c.account_name.pop(); }
+                    1 => { c.account_pass.pop(); }
+                    _ => { c.account_confirm.pop(); }
+                }
+            }
+            if inp.edge(9) {
+                c.auth_field = match c.auth_field {
+                    0 => 1,
+                    1 => if c.login_mode == 1 { 2 } else { 0 },
+                    _ => 0,
+                };
+            }
+            if inp.edge(13) {
+                c.submit_login();
+            }
+            return;
+        }
     }
     // movement
     let mut dx = 0.0f32;
@@ -508,9 +553,17 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
 
     // ---- virtual keyboard (name / chat entry) ----
     // open triggers: ABC button, tapping the creation name field, tapping the
-    // chat input box
+    // chat input box, tapping a login field
     if c.scene == Scene::Creation && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 90, 50, 300, 22) {
         c.kb_open = true;
+    }
+    if c.scene == Scene::Login && inp.lmb_edge {
+        if in_rect(inp.mouse_x, inp.mouse_y, 330, 264, 300, 22)
+            || in_rect(inp.mouse_x, inp.mouse_y, 330, 302, 300, 22)
+            || (c.login_mode == 1 && in_rect(inp.mouse_x, inp.mouse_y, 330, 344, 300, 22))
+        {
+            c.kb_open = true;
+        }
     }
     if c.panel == 4 && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 282, 376, 324, 22) {
         c.kb_open = true;
@@ -575,6 +628,11 @@ fn kb_push(c: &mut Client, ch: char) {
     match c.scene {
         Scene::Creation if c.creation_name_input.len() < 20 => c.creation_name_input.push(ch),
         Scene::Title if c.char_name.len() < 12 => c.char_name.push(ch),
+        Scene::Login => match c.auth_field {
+            0 => { if c.account_name.len() < 20 { c.account_name.push(ch); } }
+            1 => { if c.account_pass.len() < 32 { c.account_pass.push(ch); } }
+            _ => { if c.account_confirm.len() < 32 { c.account_confirm.push(ch); } }
+        },
         _ => {
             if c.chat_buf.len() < 80 {
                 c.chat_buf.push(ch);
@@ -586,6 +644,11 @@ fn kb_back(c: &mut Client) {
     match c.scene {
         Scene::Creation => c.creation_name_input.pop(),
         Scene::Title => c.char_name.pop(),
+        Scene::Login => match c.auth_field {
+            0 => c.account_name.pop(),
+            1 => c.account_pass.pop(),
+            _ => c.account_confirm.pop(),
+        },
         _ => c.chat_buf.pop(),
     };
 }
@@ -639,6 +702,67 @@ fn title(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
 }
 
 // ---------------------------------------------------------------------------
+// Login screen (the account gate: sign in / register, then selection)
+// ---------------------------------------------------------------------------
+fn login(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // ---- background ----
+    d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
+    d.glow(vw / 2, vh / 3, 260.0, rgba(90, 70, 160, 255), 0.35);
+    d.glow(vw / 2, vh / 3, 120.0, rgba(140, 120, 220, 255), 0.25);
+    d.textc(vw / 2, vh / 3 - 110, "A E T H E R I A", 4, rgba(225, 220, 255, 255));
+    let heading = if c.login_mode == 1 { "CREATE ACCOUNT" } else { "SIGN IN" };
+    d.textc(vw / 2, vh / 3 - 52, heading, 1, rgba(140, 140, 170, 255));
+
+    // ---- mode tabs ----
+    let t_in = btn(c, inp, vw / 2 - 160, 216, 150, 26, "SIGN IN", d);
+    let t_up = btn(c, inp, vw / 2 + 10, 216, 150, 26, "REGISTER", d);
+    if t_in { c.login_mode = 0; c.auth_msg.clear(); }
+    if t_up { c.login_mode = 1; c.auth_msg.clear(); }
+    // active tab underline
+    d.rect(vw / 2 - 160, 244, 150, 2, if c.login_mode == 0 { rgba(150, 160, 255, 255) } else { rgba(60, 64, 96, 255) });
+    d.rect(vw / 2 + 10, 244, 150, 2, if c.login_mode == 1 { rgba(150, 160, 255, 255) } else { rgba(60, 64, 96, 255) });
+
+    // ---- fields ----
+    // username
+    d.text(252, 268, "username", 1, rgba(200, 200, 220, 255));
+    d.rect(330, 264, 300, 22, rgba(24, 26, 40, 255));
+    d.recto(330, 264, 300, 22, 1, if c.auth_field == 0 { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+    d.text(336, 268, &c.account_name, 1, rgba(235, 235, 250, 255));
+    // password (masked)
+    d.text(252, 310, "password", 1, rgba(200, 200, 220, 255));
+    d.rect(330, 302, 300, 22, rgba(24, 26, 40, 255));
+    d.recto(330, 302, 300, 22, 1, if c.auth_field == 1 { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+    let masked: String = std::iter::repeat('*').take(c.account_pass.len()).collect();
+    d.text(336, 306, &masked, 1, rgba(235, 235, 250, 255));
+    // confirm (register only, masked)
+    if c.login_mode == 1 {
+        d.text(252, 352, "confirm", 1, rgba(200, 200, 220, 255));
+        d.rect(330, 344, 300, 22, rgba(24, 26, 40, 255));
+        d.recto(330, 344, 300, 22, 1, if c.auth_field == 2 { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+        let masked2: String = std::iter::repeat('*').take(c.account_confirm.len()).collect();
+        d.text(336, 348, &masked2, 1, rgba(235, 235, 250, 255));
+    }
+
+    // click a field to focus it
+    if inp.lmb_edge {
+        if in_rect(inp.mouse_x, inp.mouse_y, 330, 264, 300, 22) { c.auth_field = 0; }
+        if in_rect(inp.mouse_x, inp.mouse_y, 330, 302, 300, 22) { c.auth_field = 1; }
+        if c.login_mode == 1 && in_rect(inp.mouse_x, inp.mouse_y, 330, 344, 300, 22) { c.auth_field = 2; }
+    }
+
+    // ---- submit ----
+    let label = if c.login_mode == 1 { "REGISTER" } else { "SIGN IN" };
+    let b_submit = btn(c, inp, vw / 2 - 150, 396, 300, 30, label, d);
+    if b_submit { c.submit_login(); }
+
+    // ---- message + hint ----
+    if !c.auth_msg.is_empty() {
+        d.textc(vw / 2, 448, &c.auth_msg, 1, rgba(255, 160, 90, 255));
+    }
+    d.textc(vw / 2, 560, "TAB switches fields · ENTER submits · REGISTER creates a new account", 1, rgba(120, 120, 150, 255));
+}
+
+// ---------------------------------------------------------------------------
 // Character selection screen (the hub: pick / create / delete a saved char)
 // ---------------------------------------------------------------------------
 fn selection_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
@@ -663,6 +787,9 @@ fn selection_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawLis
     d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
     d.glow(vw / 2, vh / 3, 260.0, rgba(90, 70, 160, 255), 0.35);
     d.text(30, 14, "CHARACTER SELECTION", 1, rgba(225, 220, 255, 255));
+    if !c.signed_in_as.is_empty() {
+        d.text(240, 14, &format!("account: {}", c.signed_in_as), 1, rgba(150, 160, 220, 255));
+    }
     let pi = format!("page {} / {}", page + 1, pages);
     d.text(790, 14, &pi, 1, rgba(140, 140, 170, 255));
 
@@ -671,7 +798,7 @@ fn selection_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawLis
     let b_del = btn(c, inp, 130, 44, 100, 28, "DELETE", d);
     let b_prev = btn(c, inp, 240, 44, 84, 28, "< PREV", d);
     let b_next = btn(c, inp, 334, 44, 84, 28, "NEXT >", d);
-    let b_back = btn(c, inp, 428, 44, 84, 28, "BACK", d);
+    let b_back = btn(c, inp, 428, 44, 84, 28, "LOG OUT", d);
     let b_enter = btn(c, inp, 700, 44, 230, 28, "ENTER WORLD", d);
 
     // ---- cards: 4 per row, 2 rows ----
@@ -706,10 +833,10 @@ fn selection_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawLis
     if b_del { c.delete_selected_char(); }
     if b_prev { c.selection_page = ((page + pages - 1) % pages) as u32; }
     if b_next { c.selection_page = ((page + 1) % pages) as u32; }
-    if b_back { c.go_to_title(); }
+    if b_back { c.log_out(); }
     if b_enter { c.confirm_selection(); }
 
-    d.textc(vw / 2, 560, "click a card to select · ENTER to enter the world · NEW to create · DELETE to remove", 1, rgba(120, 120, 150, 255));
+    d.textc(vw / 2, 560, "click a card to select · ENTER to enter the world · NEW to create · DELETE to remove · LOG OUT to sign out", 1, rgba(120, 120, 150, 255));
 }
 
 // ---------------------------------------------------------------------------
@@ -874,11 +1001,18 @@ fn creation_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList
 }
 
 fn kick_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
-    // ENTER or click returns to the selection screen (the hub)
+    // ENTER or click dismisses the screen. A session kick ("account signed in
+    // from another session") returns to the login gate so the account can be
+    // signed in again; every other kick returns to selection (the hub).
+    let session_kick = c.kicked.contains("signed in from another session");
     if inp.edge(13) || inp.lmb_edge {
         c.kicked.clear();
         c.connected = false;
-        c.go_to_selection();
+        if session_kick {
+            c.go_to_login();
+        } else {
+            c.go_to_selection();
+        }
         return;
     }
     d.rect(0, 0, vw, vh, rgba(20, 8, 10, 255));
@@ -895,6 +1029,9 @@ fn kick_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     if hint {
         d.textc(vw / 2, vh / 2 + 46, "that name is in another session — join with a different name to play both at once", 1, rgba(180, 150, 150, 255));
         d.textc(vw / 2, vh / 2 + 64, "ENTER / click to return to character selection", 1, rgba(150, 120, 120, 255));
+    } else if session_kick {
+        d.textc(vw / 2, vh / 2 + 46, "another session signed in with your account — sign in again to take it back", 1, rgba(180, 150, 150, 255));
+        d.textc(vw / 2, vh / 2 + 64, "ENTER / click to return to login", 1, rgba(150, 120, 120, 255));
     } else {
         d.textc(vw / 2, vh / 2 + 46, "ENTER / click to return to character selection", 1, rgba(150, 120, 120, 255));
     }

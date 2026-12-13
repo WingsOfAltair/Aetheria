@@ -25,8 +25,12 @@ use lf_net::{
     M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL,
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
+    M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+    AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
+    AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB,
 };
 use lf_game::{Action, SaveSystem, SimEvent, WorldSim};
+use lf_game::save::hash_password;
 
 const PORT: u16 = 1337;
 const TICK_MS: u64 = 50; // 20 Hz
@@ -56,6 +60,9 @@ struct World {
     world_version: u32,
     clients: HashMap<u32, Sender<WMsg>>,
     slot_zone: HashMap<u32, u32>,
+    /// account bound to each socket (set on M_LOGIN/M_REGISTER, cleared on
+    /// M_LOGOUT / disconnect) — drives the per-account character list.
+    slot_account: HashMap<u32, String>,
     tick_n: u64,
 }
 
@@ -116,46 +123,172 @@ impl World {
         self.send(slot, &f);
     }
 
+    // ----- accounts -------------------------------------------------------
+
+    /// M_LOGIN / M_REGISTER — the account gate. Validate the username, check
+    /// (or create) the account, and reply M_AUTH_RESULT. On success the slot
+    /// is bound to the account: every later M_CREA_SEL lists only that
+    /// account's characters and every join claims unowned characters for it.
+    fn auth(&mut self, slot: u32, register: bool, p: &[u8]) {
+        let mut r = R::new(p);
+        let _sub = r.u8();
+        let user = r.strf(24).trim().to_string();
+        let pass = r.strf(32);
+        let confirm = if register { r.strf(32) } else { String::new() };
+
+        let name_ok = user.len() >= 3
+            && user.len() <= 20
+            && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !name_ok {
+            self.auth_reply(slot, register, false, AUTH_BAD_NAME, &user, "username: 3-20 chars [A-Z0-9-_]");
+            return;
+        }
+        // decide under the self.saves borrow, reply after it ends
+        let mut ok = false;
+        let mut code = AUTH_NO_DB;
+        let mut msg = "";
+        let mut sign_in: Option<String> = None;
+        if let Some(s) = &self.saves {
+            if register {
+                if pass.len() < 4 {
+                    code = AUTH_PASSWORD_SHORT;
+                    msg = "password: 4+ chars";
+                } else if confirm != pass {
+                    code = AUTH_CONFIRM_MISMATCH;
+                    msg = "passwords do not match";
+                } else if s.find_account(&user).is_some() {
+                    code = AUTH_TAKEN;
+                    msg = "that username is taken";
+                } else if s.create_account(&user, pass.as_bytes()).is_some() {
+                    ok = true;
+                    code = AUTH_OK;
+                    msg = "account created";
+                    sign_in = Some(user.clone());
+                } else {
+                    code = AUTH_NO_DB;
+                    msg = "could not create the account";
+                }
+            } else {
+                match s.find_account(&user) {
+                    None => {
+                        code = AUTH_NO_ACCOUNT;
+                        msg = "no such account";
+                    }
+                    Some(acc) => {
+                        if hash_password(&acc.salt, pass.as_bytes()) == acc.hash {
+                            ok = true;
+                            code = AUTH_OK;
+                            msg = "signed in";
+                            sign_in = Some(user.clone());
+                        } else {
+                            code = AUTH_BAD_PASSWORD;
+                            msg = "wrong password";
+                        }
+                    }
+                }
+            }
+        } else {
+            code = AUTH_NO_DB;
+            msg = "server has no database";
+        }
+        if let Some(u) = sign_in {
+            // Single session per account: newest sign-in wins. An older slot
+            // still bound to the account is kicked (char saved, socket closed)
+            // so the new client takes the account over.
+            let prev: Vec<u32> = self
+                .slot_account
+                .iter()
+                .filter(|(s, acc)| **s != slot && **acc == u)
+                .map(|(s, _)| *s)
+                .collect();
+            for old in prev {
+                self.kick(old, "account signed in from another session");
+            }
+            self.slot_account.insert(slot, u);
+            println!("[auth] slot {slot}: {user} {}", if register { "registered" } else { "signed in" });
+        } else {
+            println!("[auth] slot {slot}: {user} rejected ({msg})");
+        }
+        self.auth_reply(slot, register, ok, code, &user, msg);
+    }
+
+    /// M_AUTH_RESULT — sub, ok, code, user strf(24), msg strf(48).
+    fn auth_reply(&mut self, slot: u32, register: bool, ok: bool, code: u8, user: &str, msg: &str) {
+        let mut w = W::new();
+        w.u8(if register { 1 } else { 0 });
+        w.u8(if ok { 1 } else { 0 });
+        w.u8(code);
+        w.strf(user, 24);
+        w.strf(msg, 48);
+        let mut f = Vec::new();
+        encode_frame(M_AUTH_RESULT, &w.b, &mut f);
+        self.send(slot, &f);
+    }
+
     /// M_CREA_SEL — the selection screen's saved-character list request.
-    /// Replies M_CREA_LIST with every saved character (the client paginates
-    /// the cards client-side, so the whole list is sent from `offset`).
+    /// Signed-in slots get only their own characters; account-less sockets
+    /// (legacy / pre-auth) get the full list.
     fn crea_sel(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
         let offset = r.u32();
         let _limit = r.u32(); // client paginates locally; send everything
-        self.crea_list_reply(slot, offset);
+        let owner = self.slot_account.get(&slot).cloned();
+        self.crea_list_reply(slot, offset, owner.as_deref());
     }
 
     /// M_CREA_DEL — the selection screen's Delete button: drop a saved
     /// character (all five tables), then reply with the refreshed list so the
-    /// deleted card disappears client-side without a second request.
+    /// deleted card disappears client-side without a second request. Only the
+    /// owning account (or an unowned legacy character) may delete.
     fn crea_del(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
         let name = r.strf(20).trim().to_string();
+        let mut owned = true;
         if let Some(s) = &self.saves {
-            if let Err(e) = s.delete(&name) {
-                eprintln!("[crea] delete {}: {}", name, e);
+            if let Some(owner) = s.owner_of(&name) {
+                if !owner.is_empty() {
+                    owned = self.slot_account.get(&slot).map(|u| u == &owner).unwrap_or(false);
+                }
             }
         }
-        println!("[crea] {}: deleted", name);
-        self.crea_list_reply(slot, 0);
+        if owned {
+            if let Some(s) = &self.saves {
+                if let Err(e) = s.delete(&name) {
+                    eprintln!("[crea] delete {}: {}", name, e);
+                }
+            }
+            println!("[crea] {}: deleted", name);
+        } else {
+            println!("[crea] {}: delete refused (owned by another account)", name);
+        }
+        let owner = self.slot_account.get(&slot).cloned();
+        self.crea_list_reply(slot, 0, owner.as_deref());
     }
 
     /// Encode the saved-character list reply (M_CREA_LIST, sub_id = 1).
-    fn crea_list_reply(&mut self, slot: u32, offset: u32) {
+    /// `owner`: the signed-in account's characters; None = the legacy
+    /// every-character list.
+    fn crea_list_reply(&mut self, slot: u32, offset: u32, owner: Option<&str>) {
         let mut w = W::new();
         w.u8(1); // sub_id = 1 (selection list)
-        let chars: Vec<(String, u32, u32)> = match &self.saves {
-            Some(s) => s
+        let chars: Vec<(String, u32, u32)> = match (&self.saves, owner) {
+            (Some(s), Some(user)) => s
+                .list_for_owner(user)
+                .unwrap_or_default()
+                .into_iter()
+                .skip(offset as usize)
+                .map(|(n, c, l, _seen)| (n, c, l))
+                .collect(),
+            (Some(s), None) => s
                 .list()
                 .unwrap_or_default()
                 .into_iter()
                 .skip(offset as usize)
                 .map(|(n, c, l, _seen)| (n, c, l))
                 .collect(),
-            None => Vec::new(),
+            (None, _) => Vec::new(),
         };
         w.u32(chars.len() as u32);
         for (name, cls, level) in chars {
@@ -230,6 +363,25 @@ impl World {
             self.kick(old_slot, "rejoined from another session");
             return;
         }
+        // ---- account ownership (before the saved lookup + spawn) ----
+        // Someone else's character on an account slot = refused join.
+        let reject = {
+            let mut rej: Option<String> = None;
+            if let Some(s) = &self.saves {
+                let owner = s.owner_of(&name).unwrap_or_default();
+                if !owner.is_empty()
+                    && self.slot_account.get(&slot).map(|u| u != &owner).unwrap_or(false)
+                {
+                    rej = Some(owner);
+                }
+            }
+            rej
+        };
+        if let Some(owner) = reject {
+            println!("[auth] {name}: join refused — belongs to {owner}");
+            self.kick(slot, &format!("{name} belongs to another account"));
+            return;
+        }
         let saved = self.saves.as_ref().and_then(|s| s.load(&name).ok().flatten());
         let (cls, level, tier, gm) = match &saved {
             Some(cs) => (cs.cls, cs.level.max(1), cs.tier, cs.gm || want_gm),
@@ -241,6 +393,25 @@ impl World {
             pl.gm = pl.gm || gm;
         }
         println!("[world] {name} joined (class {cls} level {level}{gm})");
+        // Claim unowned characters for the signed-in account. New characters
+        // (no saved row yet) get their row written now so the claim sticks
+        // through later saves (save() keeps an existing row's owner).
+        if let Some(s) = &self.saves {
+            if s.owner_of(&name).unwrap_or_default().is_empty() {
+                if let Some(user) = self.slot_account.get(&slot).cloned() {
+                    s.set_owner(&name, &user);
+                    if saved.is_none() {
+                        if let Some(cs) = self.sim.char_snapshot(pid) {
+                            let mut cs = cs;
+                            cs.owner = user;
+                            if let Err(e) = s.save(&cs) {
+                                eprintln!("[db] save {name}: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for f in self.encode_full_for(slot, pid) {
             self.send(slot, &f);
         }
@@ -275,6 +446,7 @@ impl World {
         }
         let _ = self.clients.remove(&slot);
         let _ = self.slot_zone.remove(&slot);
+        self.slot_account.remove(&slot);
     }
 
     fn leave(&mut self, slot: u32) {
@@ -294,6 +466,7 @@ impl World {
         }
         let _ = self.clients.remove(&slot);
         let _ = self.slot_zone.remove(&slot);
+        self.slot_account.remove(&slot);
     }
 
     // ----- inbound actions ---------------------------------------------------
@@ -322,6 +495,18 @@ impl World {
             // Selection screen Delete button: drop the saved character and
             // refresh the list in the same reply (no second request needed).
             self.crea_del(slot, p);
+            return;
+        }
+        if id == M_LOGIN || id == M_REGISTER {
+            // Account gate: sign in / register. The selection screen is only
+            // reachable after M_AUTH_RESULT lands ok (client-side).
+            self.auth(slot, id == M_REGISTER, p);
+            return;
+        }
+        if id == M_LOGOUT {
+            // Selection screen LOG OUT: drop this socket's account.
+            self.slot_account.remove(&slot);
+            println!("[auth] slot {slot}: logged out");
             return;
         }
         if id == M_PING {
@@ -819,11 +1004,12 @@ fn client_loop(stream: TcpStream, world: Arc<Mutex<World>>, in_tx: Sender<Inboun
         // clone: the read loop keeps a sender for the idle keepalive ping
         g.clients.insert(slot, out_tx.clone());
         // Push the saved-character list the moment the socket upgrades: every
-        // client (web + desktop) lands on the selection hub without a request
-        // round-trip, so a lost or never-sent M_CREA_SEL can no longer strand
-        // the client on the title screen. The client's own request (sent on
-        // open) just refreshes the list — a harmless duplicate.
-        g.crea_list_reply(slot, 0);
+        // client (web + desktop) has the list in hand without a request
+        // round-trip. With the account gate the client sits on the login
+        // screen until it signs in (M_CREA_LIST no longer flips the scene
+        // pre-auth), and the post-auth request lists only that account's
+        // characters — this boot push is the legacy list, stored, not shown.
+        g.crea_list_reply(slot, 0, None);
     }
     let writer_stream = stream.try_clone().unwrap();
     let writer = thread::spawn(move || {
@@ -904,6 +1090,7 @@ fn main() {
         world_version: 0,
         clients: HashMap::new(),
         slot_zone: HashMap::new(),
+        slot_account: HashMap::new(),
         tick_n: 0,
     }));
     let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap_or_else(|e| {
