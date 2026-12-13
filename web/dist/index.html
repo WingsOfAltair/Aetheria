@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Aetheria - Lumenforge Engine</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -15,11 +15,16 @@
             justify-content: center;
             align-items: center;
             min-height: 100vh;
-            gap: 10px;
+            min-height: 100dvh;
         }
         #game {
             position: relative;
-            width: min(960px, 100vw);
+            /* Fit BOTH viewport dimensions (portrait / desktop): the frame
+               keeps its 960x600 aspect and never grows taller than the
+               screen. dvh tracks the mobile browser's dynamic toolbar; the
+               vh line is the fallback for older browsers. */
+            width: min(960px, 100vw, calc(100vh * 960 / 600));
+            width: min(960px, 100vw, calc(100dvh * 960 / 600));
             aspect-ratio: 960 / 600;
             background: #0f111b;
             border: 2px solid #3a4a5e;
@@ -36,33 +41,33 @@
             height: 100%;
             touch-action: none;
         }
-        .status {
-            padding: 8px 12px;
-            border-radius: 6px;
-            font-size: 12px;
-            font-weight: 600;
-            background: rgba(232, 232, 232, 0.1);
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            color: #e8e8e8;
-            max-width: 960px;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
+        /* Landscape phone / tablet: FULLSCREEN. The game frame covers the
+           whole viewport and the 960x600 canvas is stretched edge-to-edge
+           (the scenes paint their background across the full frame, so the
+           stretch just fills the screen — no letterbox bars, no status
+           line). Portrait keeps the fitted aspect-ratio box centered. */
+        @media (orientation: landscape) and (pointer: coarse) {
+            #game {
+                width: 100vw;
+                width: 100dvw;
+                height: 100vh;
+                height: 100dvh;
+                aspect-ratio: auto;
+                border: none;
+                border-radius: 0;
+            }
         }
-        .status.error { background: rgba(255, 82, 82, 0.15); border-color: rgba(255, 82, 82, 0.4); }
     </style>
 </head>
 <body>
     <div id="game">
         <canvas id="canvas" width="960" height="600"></canvas>
     </div>
-    <div class="status" id="status"></div>
 
     <!-- cache-bust: IIS serves heuristic Cache-Control headers, so a stale
          cached aetheria.js (or a stale index.html pinning an old one) can
          outlive a deploy. Bump ?v= whenever the JS changes; the :1337 server
          already answers no-store. -->
-    <script src="aetheria.js?v=20261213"></script>
+    <script src="aetheria.js?v=20261213c"></script>
 </body>
 </html>
-

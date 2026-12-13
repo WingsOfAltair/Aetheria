@@ -17,6 +17,8 @@ const H = 600;
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d", { alpha: false });
 const game = document.getElementById("game");
+// The status line was removed from the page (the game now fills the whole
+// view); setStatus stays null-safe so every call site keeps working.
 const statusEl = document.getElementById("status");
 
 let E = null;          // wasm exports
@@ -175,7 +177,7 @@ function connect() {
 }
 
 function setStatus(s) {
-  statusEl.textContent = s;
+  if (statusEl) statusEl.textContent = s;
 }
 
 // ---- framebuffer blit ----
