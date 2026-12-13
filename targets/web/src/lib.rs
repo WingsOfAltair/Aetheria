@@ -8,7 +8,7 @@
 use lf_core::{DrawList, Font, ImageStore, rasterize};
 use lf_game::client::Client;
 use lf_game::client_draw::draw_frame;
-use lf_game::client_draw::Inp;
+use lf_game::client_draw::{Inp, Touch};
 use lf_game::client::Scene;
 
 const VW: i32 = 960;
@@ -27,6 +27,7 @@ struct WApp {
     rmb_edge: bool,
     chars: Vec<char>,
     backspace: bool,
+    touches: Vec<Touch>,
     client: Client,
     font: Font,
     images: ImageStore,
@@ -71,6 +72,7 @@ pub extern "C" fn a_init() -> u32 {
             rmb_edge: false,
             chars: Vec::new(),
             backspace: false,
+            touches: Vec::new(),
             client: Client::new(),
             font: Font::new(),
             images: ImageStore::new(),
@@ -110,6 +112,7 @@ pub extern "C" fn a_frame(_dt_ms: u32) {
             rmb_edge: a.rmb_edge,
             chars: std::mem::take(&mut a.chars),
             backspace: a.backspace,
+            touches: a.touches.clone(),
         };
         draw_frame(&mut a.client, &inp, VW, VH, &mut d);
         // Desktop parity: rasterize EVERY scene. The GDI screens (title,
@@ -195,6 +198,56 @@ pub extern "C" fn a_mouse_btn(btn: u32, down: u32) {
                 a.rmb_edge = true;
             }
             a.rmb = down != 0;
+        }
+    }
+}
+
+// ---- touch (mobile browsers): one contact id per finger ----
+
+/// Finger down. Mirrors the mouse model: lmb latches + edge, and the contact
+/// position becomes mouse_x/y (facing + hit tests). JS calls this from
+/// pointerdown (pointerType != "mouse") and suppresses the compatibility
+/// mouse events, so the touch path is the only one that fires.
+#[no_mangle]
+pub extern "C" fn a_touch_begin(id: u32, x: i32, y: i32) {
+    unsafe {
+        let a = app();
+        a.mouse = (x, y);
+        if !a.lmb {
+            a.lmb_edge = true;
+        }
+        a.lmb = true;
+        match a.touches.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.x = x;
+                t.y = y;
+            }
+            None => a.touches.push(Touch { id, x, y }),
+        }
+    }
+}
+
+/// Finger moved (same contact id).
+#[no_mangle]
+pub extern "C" fn a_touch_move(id: u32, x: i32, y: i32) {
+    unsafe {
+        let a = app();
+        a.mouse = (x, y);
+        if let Some(t) = a.touches.iter_mut().find(|t| t.id == id) {
+            t.x = x;
+            t.y = y;
+        }
+    }
+}
+
+/// Finger up. lmb releases when the last contact leaves.
+#[no_mangle]
+pub extern "C" fn a_touch_end(id: u32) {
+    unsafe {
+        let a = app();
+        a.touches.retain(|t| t.id != id);
+        if a.touches.is_empty() {
+            a.lmb = false;
         }
     }
 }

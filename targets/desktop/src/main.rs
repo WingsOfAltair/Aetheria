@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use lf_core::{DrawList, Font, ImageStore, rasterize};
 use lf_game::client::Client;
-use lf_game::client_draw::{draw_frame, Inp, K_DOWN, K_ESCAPE, K_F9, K_LEFT, K_RIGHT, K_UP};
+use lf_game::client_draw::{draw_frame, Inp, Touch, K_DOWN, K_ESCAPE, K_F9, K_LEFT, K_RIGHT, K_UP};
 
 use ws_client::Ws;
 
@@ -55,6 +55,22 @@ mod win {
     #[repr(C)]
     pub struct BITMAPINFO { pub bmiHeader: BITMAPINFOHEADER, pub bmiColors: [u32; 1] }
 
+    /// WM_TOUCH contact record (winuser.h tagTOUCHINPUT). x/y are 1/100
+    /// physical device px; dwFlags low bits: MOVE 0x1, DOWN 0x2, UP 0x4,
+    /// INRANGE 0x8, PALM 0x80.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct TouchInput {
+        pub x: i32,
+        pub y: i32,
+        pub id_touch: u32,
+        pub h_source: *mut c_void,
+        pub dw_flags: u32,
+        pub dw_mask: u32,
+        pub dw_time: u32,
+        pub dw_extra: u32,
+    }
+
     #[link(name = "user32")]
     #[link(name = "gdi32")]
     extern "system" {
@@ -77,6 +93,12 @@ mod win {
         pub fn StretchDIBits(hdc: HDC, x: c_int, y: c_int, w: c_int, h: c_int, sx: c_int, sy: c_int, sw: c_int, sh: c_int, bits: *const c_void, info: *const BITMAPINFO, usage: u32, rop: u32) -> c_int;
         pub fn GetLastError() -> u32;
         pub fn CreateSolidBrush(rgb: u32) -> *mut c_void;
+        pub fn RegisterTouchWindow(hwnd: HWND, flags: u32) -> i32;
+        pub fn GetTouchInputInfo(h: *mut c_void, c_inputs: u32, p: *mut TouchInput, c_size: i32) -> i32;
+        pub fn CloseTouchInputHandle(h: *mut c_void) -> i32;
+        pub fn GetWindowRect(hwnd: HWND, r: *mut RECT) -> i32;
+        pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+        pub fn GetDpiForSystem() -> u32;
     }
 
     pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
@@ -90,6 +112,7 @@ mod win {
     pub const WM_RBUTTONDOWN: u32 = 0x0204;
     pub const WM_RBUTTONUP: u32 = 0x0205;
     pub const WM_MOUSEMOVE: u32 = 0x0200;
+    pub const WM_TOUCH: u32 = 0x0240;
     pub const DIB_RGB_COLORS: u32 = 0;
     pub const SRCCOPY: u32 = 0x00CC0020;
     pub const PM_REMOVE: u32 = 1;
@@ -115,6 +138,7 @@ struct App {
     rmb_edge: bool,
     chars: Vec<char>,
     backspace: bool,
+    touches: Vec<Touch>,
     client: Client,
     ws: Option<Ws>,
     ws_err: String,
@@ -214,8 +238,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         WM_LBUTTONDOWN => {
+            // touch echo: a WM_TOUCH contact already holds lmb and Windows
+            // synthesizes this mouse message right after — latch the edge only
+            // when the button is genuinely new, or every tap double-fires
+            if !a.lmb {
+                a.lmb_edge = true;
+            }
             a.lmb = true;
-            a.lmb_edge = true;
             a.mouse = mouse_from_lparam(hwnd, l);
             0
         }
@@ -224,13 +253,81 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         WM_RBUTTONDOWN => {
+            if !a.rmb {
+                a.rmb_edge = true;
+            }
             a.rmb = true;
-            a.rmb_edge = true;
             a.mouse = mouse_from_lparam(hwnd, l);
             0
         }
         WM_RBUTTONUP => {
             a.rmb = false;
+            0
+        }
+        WM_TOUCH => {
+            // wParam low word = contact count; lParam = touch-input handle.
+            // Coords are 1/100 physical px. The window is DPI-unaware, so
+            // GetWindowRect reports virtualized px — divide by the DPI scale,
+            // subtract the window origin, and map the client rect into the
+            // 960x600 logical viewport (same stretch the blit uses).
+            let n = ((w & 0xFFFF) as usize).min(64);
+            if n > 0 {
+                let mut dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+                if dpi <= 0.0 {
+                    dpi = unsafe { GetDpiForSystem() } as f32;
+                }
+                let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+                let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                unsafe { GetWindowRect(hwnd, &mut wr); GetClientRect(hwnd, &mut cr) };
+                let cw = (cr.right - cr.left).max(1) as f32;
+                let ch = (cr.bottom - cr.top).max(1) as f32;
+                let mut inputs = vec![TouchInput {
+                    x: 0, y: 0, id_touch: 0, h_source: std::ptr::null_mut(),
+                    dw_flags: 0, dw_mask: 0, dw_time: 0, dw_extra: 0,
+                }; n];
+                let ok = unsafe {
+                    GetTouchInputInfo(
+                        l as *mut std::ffi::c_void,
+                        n as u32,
+                        inputs.as_mut_ptr(),
+                        std::mem::size_of::<TouchInput>() as i32,
+                    )
+                };
+                if ok != 0 {
+                    for ti in inputs.iter() {
+                        if ti.dw_flags & 0x0080 != 0 {
+                            continue; // TOUCHEVENTF_PALM: palm rejection, not a touch
+                        }
+                        let vx = ((ti.x as f32 / 100.0 / scale) - wr.left as f32) * (VW as f32 / cw);
+                        let vy = ((ti.y as f32 / 100.0 / scale) - wr.top as f32) * (VH as f32 / ch);
+                        let vx = vx as i32;
+                        let vy = vy as i32;
+                        let down = ti.dw_flags & 0x0002 != 0; // TOUCHEVENTF_DOWN
+                        let up = ti.dw_flags & 0x0004 != 0; // TOUCHEVENTF_UP
+                        if up {
+                            a.touches.retain(|t| t.id != ti.id_touch);
+                            if a.touches.is_empty() {
+                                a.lmb = false;
+                            }
+                        } else {
+                            match a.touches.iter_mut().find(|t| t.id == ti.id_touch) {
+                                Some(t) => {
+                                    t.x = vx;
+                                    t.y = vy;
+                                }
+                                None => a.touches.push(Touch { id: ti.id_touch, x: vx, y: vy }),
+                            }
+                            a.lmb = true;
+                            if down {
+                                a.lmb_edge = true;
+                            }
+                        }
+                        a.mouse = (vx, vy);
+                    }
+                }
+                unsafe { CloseTouchInputHandle(l as *mut std::ffi::c_void) };
+            }
             0
         }
         WM_DESTROY => {
@@ -258,6 +355,7 @@ fn main() {
         rmb_edge: false,
         chars: Vec::new(),
         backspace: false,
+        touches: Vec::new(),
         client: Client::new(),
         ws: None,
         ws_err: String::new(),
@@ -318,6 +416,9 @@ fn main() {
             eprintln!("CreateWindowExA failed: error {}", GetLastError());
             return;
         }
+        // touch: register for WM_TOUCH (without it the window gets
+        // WM_GESTURE instead); TWF_FINETOUCH = non-coalesced contacts
+        unsafe { RegisterTouchWindow(hwnd, 1) };
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
@@ -419,6 +520,7 @@ fn main() {
                 rmb_edge: a.rmb_edge,
                 chars: std::mem::take(&mut a.chars),
                 backspace: a.backspace,
+                touches: a.touches.clone(),
             };
             draw_frame(&mut a.client, &inp, VW, VH, &mut d);
             a.keys_prev = a.keys;

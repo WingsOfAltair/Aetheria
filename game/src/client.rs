@@ -243,6 +243,11 @@ pub struct Client {
     pub facing: f32,
     pub lmb_edge: bool,
     pub rmb_edge: bool,
+    /// touch widgets: flipped by the renderer once the first touch contact is
+    /// seen; stick + action buttons + virtual keyboard only draw from then on
+    pub touch_on: bool,
+    /// virtual keyboard open (name / chat entry)
+    pub kb_open: bool,
     // UI state for creation/selection screens
     pub creation_name_input: String,
     pub creation_cls_ui: u32,
@@ -326,6 +331,8 @@ impl Default for Client {
             facing: 0.0,
             lmb_edge: false,
             rmb_edge: false,
+            touch_on: false,
+            kb_open: false,
             panel: 0,
             sel: -1,
             chat_lines: Vec::new(),
@@ -403,6 +410,8 @@ impl Client {
             facing: 0.0,
             lmb_edge: false,
             rmb_edge: false,
+            touch_on: false,
+            kb_open: false,
             panel: 0,
             sel: -1,
             chat_lines: Vec::new(),

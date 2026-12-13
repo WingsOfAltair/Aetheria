@@ -41,6 +41,20 @@ pub struct Inp {
     /// printable chars received this frame (name/chat entry)
     pub chars: Vec<char>,
     pub backspace: bool,
+    /// active touch contacts in logical 960x600 canvas coords — one per finger
+    /// down. Targets report these (browser pointer events / WM_TOUCH); the
+    /// touch widgets hit-test them. Empty for mouse/keyboard players, so the
+    /// touch layer never draws for them.
+    pub touches: Vec<Touch>,
+}
+
+/// One active touch contact. `id` is the browser pointerId / Windows touch id,
+/// stable while the finger stays down.
+#[derive(Clone)]
+pub struct Touch {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
 }
 impl Inp {
     pub fn down(&self, k: u32) -> bool {
@@ -128,7 +142,11 @@ fn node_color(ty: u8) -> u32 {
 // ---------------------------------------------------------------------------
 /// Advance + render one frame. `dt` in seconds.
 pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
-    handle_input(c, inp, vw, vh);
+    // Touch widgets fold into the normal input path: the virtual stick adds a
+    // movement vector, the USE button raises the interact edge. Classified
+    // before handle_input so both land in the same per-frame input writes.
+    let ts = touch_state(c, inp);
+    handle_input(c, inp, vw, vh, &ts);
     c.update(1.0 / 60.0);
 
     if !c.kicked.is_empty() {
@@ -147,9 +165,14 @@ pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList)
             panel(c, inp, vw, vh, d);
         }
     }
+    // touch widgets draw last, on top of every scene (stick, action buttons,
+    // virtual keyboard)
+    if c.touch_on {
+        touch_widgets(c, inp, vw, vh, d);
+    }
 }
 
-fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32) {
+fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
     // chat entry (panel 4)
     if c.panel == 4 {
         for ch in &inp.chars {
@@ -218,7 +241,8 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32) {
         dx += 1.0;
     }
     if c.panel == 0 && c.me != 0 {
-        c.move_dir = (dx, dy);
+        // virtual stick adds onto WASD/arrows; both clamp to [-1, 1]
+        c.move_dir = ((dx + ts.stick.0).clamp(-1.0, 1.0), (dy + ts.stick.1).clamp(-1.0, 1.0));
     } else {
         c.move_dir = (0.0, 0.0);
     }
@@ -237,7 +261,8 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32) {
     c.lmb = inp.lmb;
     c.rmb = inp.rmb;
     c.lmb_edge = inp.lmb_edge;
-    c.rmb_edge = inp.rmb_edge;
+    // USE button on the touch overlay raises the interact edge
+    c.rmb_edge = inp.rmb_edge || ts.use_btn;
     // hotkeys
     if inp.edge(105) {
         c.panel = if c.panel == 1 { 0 } else { 1 };
@@ -281,6 +306,230 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32) {
             c.send_save_req();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Touch widgets — mobile browsers + Windows touch monitors
+// ---------------------------------------------------------------------------
+// Targets report active touch contacts in logical 960x600 canvas space (browser
+// pointer events / WM_TOUCH). The first contact flips `touch_on` and the widget
+// layer appears: a virtual stick (bottom-left thumb rest), an ATK cluster
+// (attack / interact / menu / keyboard), and an on-screen keyboard for name and
+// chat entry. Everything folds into the existing input path — the stick vector
+// into c.move_dir, USE into the interact edge, keyboard keys into the scene's
+// text field — so mouse/keyboard players never see any of it.
+
+struct TState {
+    /// virtual stick vector (-1..1 per axis), deadzoned
+    stick: (f32, f32),
+    /// USE button was tapped this frame (the click that started on it)
+    use_btn: bool,
+}
+
+// stick zone: bottom-left thumb rest, above the status bars
+const STICK_CX: i32 = 100;
+const STICK_CY: i32 = 452;
+const STICK_R: i32 = 62;
+// action buttons: ATK big, USE/MENU/ABC ring around it
+const BTN_ATK: (i32, i32, i32) = (850, 440, 36);
+const BTN_USE: (i32, i32, i32) = (926, 506, 27);
+const BTN_MENU: (i32, i32, i32) = (850, 530, 27);
+const BTN_ABC: (i32, i32, i32) = (776, 506, 27);
+
+fn in_circ(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+fn in_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+/// Classify the current contacts: virtual-stick vector + USE tap. Runs before
+/// handle_input so the stick folds into movement and USE into the interact
+/// edge; MENU/ABC/keyboard are applied in touch_widgets (after the scenes, like
+/// every other in-canvas button).
+fn touch_state(c: &mut Client, inp: &Inp) -> TState {
+    if !inp.touches.is_empty() {
+        c.touch_on = true;
+    }
+    let mut stick = (0.0f32, 0.0f32);
+    for t in inp.touches.iter() {
+        let dx = t.x - STICK_CX;
+        let dy = t.y - STICK_CY;
+        if dx * dx + dy * dy <= STICK_R * STICK_R {
+            let mut vx = dx as f32 / STICK_R as f32;
+            let mut vy = dy as f32 / STICK_R as f32;
+            let m = (vx * vx + vy * vy).sqrt();
+            if m > 0.25 {
+                let k = m.min(1.0) / m;
+                vx *= k;
+                vy *= k;
+                stick = (vx, vy);
+            }
+        }
+    }
+    // USE: the click that started on the button (mouse_x/y tracks the latest
+    // contact — the one that produced the lmb edge)
+    let use_btn =
+        inp.lmb_edge && in_circ(inp.mouse_x, inp.mouse_y, BTN_USE.0, BTN_USE.1, BTN_USE.2);
+    TState { stick, use_btn }
+}
+
+/// Draw the touch layer and handle its buttons. Keyboard keys push characters
+/// into whichever text field the scene owns (creation name / chat buffer).
+fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // ---- virtual stick zone ----
+    d.circle(STICK_CX, STICK_CY, STICK_R as f32, rgba(12, 14, 24, 110));
+    d.ring(STICK_CX, STICK_CY, STICK_R as f32, 2, rgba(110, 115, 160, 200));
+    // knob follows the stick contact, clamped to the zone radius
+    let mut knob = (STICK_CX, STICK_CY);
+    for t in inp.touches.iter() {
+        let dx = t.x - STICK_CX;
+        let dy = t.y - STICK_CY;
+        if dx * dx + dy * dy <= STICK_R * STICK_R {
+            let m = ((dx * dx + dy * dy) as f32).sqrt();
+            let k = if m > STICK_R as f32 { STICK_R as f32 / m } else { 1.0 };
+            knob = (STICK_CX + (dx as f32 * k) as i32, STICK_CY + (dy as f32 * k) as i32);
+        }
+    }
+    d.circle(knob.0, knob.1, 16.0, rgba(70, 76, 110, 220));
+    d.ring(knob.0, knob.1, 16.0, 2, rgba(150, 160, 220, 200));
+
+    // ---- action buttons ----
+    let atk_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_ATK.0, BTN_ATK.1, BTN_ATK.2));
+    let use_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_USE.0, BTN_USE.1, BTN_USE.2));
+    let menu_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_MENU.0, BTN_MENU.1, BTN_MENU.2));
+    let abc_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_ABC.0, BTN_ABC.1, BTN_ABC.2));
+    d.circle(BTN_ATK.0, BTN_ATK.1, BTN_ATK.2 as f32, rgba(20, 22, 36, if atk_hot { 235 } else { 200 }));
+    d.ring(
+        BTN_ATK.0, BTN_ATK.1, BTN_ATK.2 as f32, 2,
+        if atk_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+    );
+    d.textc(BTN_ATK.0, BTN_ATK.1 - 4, "ATK", 1, rgba(230, 232, 250, 255));
+    d.circle(BTN_USE.0, BTN_USE.1, BTN_USE.2 as f32, rgba(20, 22, 36, if use_hot { 235 } else { 200 }));
+    d.ring(
+        BTN_USE.0, BTN_USE.1, BTN_USE.2 as f32, 2,
+        if use_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+    );
+    d.textc(BTN_USE.0, BTN_USE.1 - 4, "USE", 1, rgba(230, 232, 250, 255));
+    d.circle(BTN_MENU.0, BTN_MENU.1, BTN_MENU.2 as f32, rgba(20, 22, 36, if menu_hot { 235 } else { 200 }));
+    d.ring(
+        BTN_MENU.0, BTN_MENU.1, BTN_MENU.2 as f32, 2,
+        if menu_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+    );
+    d.textc(BTN_MENU.0, BTN_MENU.1 - 4, "MENU", 1, rgba(230, 232, 250, 255));
+    d.circle(BTN_ABC.0, BTN_ABC.1, BTN_ABC.2 as f32, rgba(20, 22, 36, if abc_hot { 235 } else { 200 }));
+    d.ring(
+        BTN_ABC.0, BTN_ABC.1, BTN_ABC.2 as f32, 2,
+        if abc_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+    );
+    d.textc(BTN_ABC.0, BTN_ABC.1 - 4, "ABC", 1, rgba(230, 232, 250, 255));
+
+    // ---- button actions ----
+    if inp.lmb_edge {
+        if in_circ(inp.mouse_x, inp.mouse_y, BTN_MENU.0, BTN_MENU.1, BTN_MENU.2) {
+            // cycle panels: inv -> quest -> craft -> shop -> chat -> close
+            c.panel = match c.panel {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                3 => 6,
+                6 => 4,
+                4 => 0,
+                _ => 0,
+            };
+            if c.panel == 4 {
+                c.kb_open = true;
+            }
+        } else if in_circ(inp.mouse_x, inp.mouse_y, BTN_ABC.0, BTN_ABC.1, BTN_ABC.2) {
+            c.kb_open = !c.kb_open;
+        }
+    }
+
+    // ---- virtual keyboard (name / chat entry) ----
+    // open triggers: ABC button, tapping the creation name field, tapping the
+    // chat input box
+    if c.scene == Scene::Creation && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 90, 50, 300, 22) {
+        c.kb_open = true;
+    }
+    if c.panel == 4 && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 282, 376, 324, 22) {
+        c.kb_open = true;
+    }
+    if c.kb_open {
+        let kw = 400;
+        let kx = (vw - kw) / 2;
+        let ky = vh - 190;
+        d.rect(kx, ky, kw, 178, rgba(14, 16, 28, 245));
+        d.recto(kx, ky, kw, 178, 1, rgba(100, 106, 155, 255));
+        let rows: [&[(&str, i32)]; 4] = [
+            &[("1", 28), ("2", 28), ("3", 28), ("4", 28), ("5", 28), ("6", 28), ("7", 28), ("8", 28), ("9", 28), ("0", 28)],
+            &[("Q", 28), ("W", 28), ("E", 28), ("R", 28), ("T", 28), ("Y", 28), ("U", 28), ("I", 28), ("O", 28), ("P", 28)],
+            &[("A", 28), ("S", 28), ("D", 28), ("F", 28), ("G", 28), ("H", 28), ("J", 28), ("K", 28), ("L", 28), ("DEL", 59)],
+            &[("Z", 28), ("X", 28), ("C", 28), ("V", 28), ("B", 28), ("N", 28), ("M", 28), (",", 28), (".", 28), ("SPC", 56), ("OK", 44)],
+        ];
+        let mut y = ky + 10;
+        for row in rows.iter() {
+            let w: i32 = row.iter().map(|(_, w)| *w + 3).sum::<i32>() - 3;
+            let mut x = kx + (kw - w) / 2;
+            for (label, wkey) in row.iter() {
+                // SEND replaces OK while the chat panel owns the keyboard
+                let ok: &str = if *label == "OK" && c.panel == 4 { "SEND" } else { *label };
+                if inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, x, y, *wkey, 30) {
+                    if *label == "DEL" {
+                        kb_back(c);
+                    } else if *label == "SPC" {
+                        kb_push(c, ' ');
+                    } else if *label == "OK" {
+                        if c.panel == 4 {
+                            let msg = c.chat_buf.clone();
+                            c.send_chat(&msg);
+                            c.chat_buf.clear();
+                            c.panel = 0;
+                        }
+                        c.kb_open = false;
+                    } else {
+                        let b = label.as_bytes();
+                        if b.len() == 1 {
+                            kb_push(c, b[0] as char);
+                        }
+                    }
+                }
+                let hot = inp.touches.iter().any(|t| in_rect(t.x, t.y, x, y, *wkey, 30));
+                d.rect(x, y, *wkey, 30, rgba(30, 32, 52, if hot { 255 } else { 230 }));
+                d.recto(
+                    x, y, *wkey, 30, 1,
+                    if hot { rgba(150, 160, 220, 255) } else { rgba(95, 100, 145, 255) },
+                );
+                d.textc(x + *wkey / 2, y + 11, ok, 1, rgba(230, 232, 250, 255));
+                x += *wkey + 3;
+            }
+            y += 30 + 6;
+        }
+    }
+}
+
+/// Keyboard char -> the scene's text field (creation name / chat buffer / title
+/// name). Mirrors handle_input's entry filters; the keyboard's own keys are
+/// already valid chars, so no graphic-only rule here.
+fn kb_push(c: &mut Client, ch: char) {
+    match c.scene {
+        Scene::Creation if c.creation_name_input.len() < 20 => c.creation_name_input.push(ch),
+        Scene::Title if c.char_name.len() < 12 => c.char_name.push(ch),
+        _ => {
+            if c.chat_buf.len() < 80 {
+                c.chat_buf.push(ch);
+            }
+        }
+    }
+}
+fn kb_back(c: &mut Client) {
+    match c.scene {
+        Scene::Creation => c.creation_name_input.pop(),
+        Scene::Title => c.char_name.pop(),
+        _ => c.chat_buf.pop(),
+    };
 }
 
 fn is_gm(c: &Client) -> bool {

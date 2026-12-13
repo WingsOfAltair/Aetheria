@@ -80,6 +80,33 @@ window.addEventListener("mouseup", (e) => {
 });
 game.addEventListener("contextmenu", (e) => e.preventDefault());
 
+// ---- touch (mobile browsers + touchscreens) ----
+// Pointer events with one contact id per finger. Mouse/pen keep the classic
+// mouse path above; touch contacts go through a_touch_* so multi-finger sticks
+// and the on-screen buttons work. preventDefault suppresses the synthetic
+// compatibility mouse events + page scroll/zoom; pointer capture keeps moves
+// flowing when a finger slides off the canvas.
+const activeTouches = new Set();
+game.addEventListener("pointerdown", (e) => {
+  if (!E || e.pointerType === "mouse") return;
+  e.preventDefault();
+  const [x, y] = mousePos(e);
+  activeTouches.add(e.pointerId);
+  try { game.setPointerCapture(e.pointerId); } catch (_) {}
+  E.a_touch_begin(e.pointerId, x, y);
+}, { passive: false });
+window.addEventListener("pointermove", (e) => {
+  if (!E || !activeTouches.has(e.pointerId)) return;
+  const [x, y] = mousePos(e);
+  E.a_touch_move(e.pointerId, x, y);
+}, { passive: false });
+function touchEnd(e) {
+  if (!E || !activeTouches.delete(e.pointerId)) return;
+  E.a_touch_end(e.pointerId);
+}
+window.addEventListener("pointerup", touchEnd);
+window.addEventListener("pointercancel", touchEnd);
+
 // ---- websocket (auto-reconnect) ----
 // The WebSocket backend is wss://backend-aetheria.plancksoft.net/ — Cloudflare
 // terminates TLS on 443 and proxies through to the game server's plain-TCP
@@ -223,7 +250,10 @@ function loop(ts) {
     mem = E.memory;
     E.a_init();
     connect();
-    setStatus("ready — WASD/arrows move · LMB attack · F9 menu");
+    const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+    setStatus(coarse
+      ? "ready — touch: stick moves · ATK attacks · ABC keyboard · MENU panels"
+      : "ready — WASD/arrows move · LMB attack · F9 menu");
     requestAnimationFrame(loop);
   } catch (err) {
     setStatus("failed to start: " + err.message);
