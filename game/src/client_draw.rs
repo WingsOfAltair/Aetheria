@@ -320,7 +320,8 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
 // text field — so mouse/keyboard players never see any of it.
 
 struct TState {
-    /// virtual stick vector (-1..1 per axis), deadzoned
+    /// virtual stick vector (-1..1 per axis): deadzoned at the raw thumb,
+    /// then eased frame-to-frame inside touch_state
     stick: (f32, f32),
     /// USE button was tapped this frame (the click that started on it)
     use_btn: bool,
@@ -330,6 +331,15 @@ struct TState {
 const STICK_CX: i32 = 100;
 const STICK_CY: i32 = 452;
 const STICK_R: i32 = 62;
+// stick feel: fraction of the radius inside which thumb tremor is ignored,
+// plus the per-frame easing factors (the renderer steps a fixed 1/60 s, so
+// frame-constant factors behave identically on both targets). The movement
+// vector eases toward the raw thumb target (~100 ms to settle) so direction
+// changes, deadzone crossings and releases glide; the knob trails a touch
+// faster so it stays glued to the finger.
+const STICK_DEAD: f32 = 0.25;
+const STICK_EASE: f32 = 0.32;
+const KNOB_EASE: f32 = 0.45;
 // action buttons: ATK big, USE/MENU/ABC ring around it
 const BTN_ATK: (i32, i32, i32) = (850, 440, 36);
 const BTN_USE: (i32, i32, i32) = (926, 506, 27);
@@ -354,27 +364,76 @@ fn touch_state(c: &mut Client, inp: &Inp) -> TState {
     if !inp.touches.is_empty() {
         c.touch_on = true;
     }
-    let mut stick = (0.0f32, 0.0f32);
-    for t in inp.touches.iter() {
-        let dx = t.x - STICK_CX;
-        let dy = t.y - STICK_CY;
-        if dx * dx + dy * dy <= STICK_R * STICK_R {
-            let mut vx = dx as f32 / STICK_R as f32;
-            let mut vy = dy as f32 / STICK_R as f32;
-            let m = (vx * vx + vy * vy).sqrt();
-            if m > 0.25 {
-                let k = m.min(1.0) / m;
-                vx *= k;
-                vy *= k;
-                stick = (vx, vy);
+
+    // ---- floating stick ----
+    // The stick anchors where the thumb first went down instead of at the zone
+    // center: the vector is measured from that anchor, so the thumb can start
+    // anywhere in the zone and drag a full-range stick in any direction. While
+    // anchored, a finger that slides past the rim keeps its direction at full
+    // magnitude instead of dropping the stick, and the anchor only clears when
+    // the contact actually lifts — after which the vector eases to zero and the
+    // character glides to a stop instead of snapping.
+    let mut anchor = match c.stick_anchor {
+        Some(a) if inp.touches.iter().any(|t| t.id == a.0) => Some(a), // still down
+        _ => None, // finger lifted (or no anchor yet): look for a new one below
+    };
+    if anchor.is_none() {
+        // promote the first contact resting in the zone (a thumb landing on the
+        // rim, or a finger that slid in from outside); same-frame handoff when
+        // the anchored finger lifts
+        match inp
+            .touches
+            .iter()
+            .find(|t| in_circ(t.x, t.y, STICK_CX, STICK_CY, STICK_R))
+        {
+            Some(t) => {
+                let a = (t.id, t.x, t.y);
+                c.stick_anchor = Some(a);
+                anchor = Some(a);
             }
+            None => c.stick_anchor = None,
         }
     }
+
+    // Raw target from the anchor: deadzoned, rim-clamped, direction preserved
+    // when the finger drags past the rim. The knob tracks the raw finger
+    // offset (anchor offset + finger offset, clamped to the rim), expressed
+    // from the zone center for the widget draw.
+    let mut target = (0.0f32, 0.0f32);
+    let mut knob = (0.0f32, 0.0f32);
+    if let Some((id, ax, ay)) = anchor {
+        if let Some(t) = inp.touches.iter().find(|t| t.id == id) {
+            let dx = (t.x - ax) as f32;
+            let dy = (t.y - ay) as f32;
+            let m = (dx * dx + dy * dy).sqrt() / STICK_R as f32;
+            if m > STICK_DEAD {
+                let k = m.min(1.0) / m;
+                target = (dx / STICK_R as f32 * k, dy / STICK_R as f32 * k);
+            }
+            let kk = if m > 1.0 { 1.0 / m } else { 1.0 };
+            knob = (
+                (ax - STICK_CX) as f32 + dx * kk,
+                (ay - STICK_CY) as f32 + dy * kk,
+            );
+        }
+    }
+
+    // Ease the movement vector and the knob toward their targets so direction
+    // changes and releases glide instead of snapping.
+    c.stick_vec = (
+        c.stick_vec.0 + (target.0 - c.stick_vec.0) * STICK_EASE,
+        c.stick_vec.1 + (target.1 - c.stick_vec.1) * STICK_EASE,
+    );
+    c.stick_knob = (
+        c.stick_knob.0 + (knob.0 - c.stick_knob.0) * KNOB_EASE,
+        c.stick_knob.1 + (knob.1 - c.stick_knob.1) * KNOB_EASE,
+    );
+
     // USE: the click that started on the button (mouse_x/y tracks the latest
     // contact — the one that produced the lmb edge)
     let use_btn =
         inp.lmb_edge && in_circ(inp.mouse_x, inp.mouse_y, BTN_USE.0, BTN_USE.1, BTN_USE.2);
-    TState { stick, use_btn }
+    TState { stick: c.stick_vec, use_btn }
 }
 
 /// Draw the touch layer and handle its buttons. Keyboard keys push characters
@@ -383,19 +442,18 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     // ---- virtual stick zone ----
     d.circle(STICK_CX, STICK_CY, STICK_R as f32, rgba(12, 14, 24, 110));
     d.ring(STICK_CX, STICK_CY, STICK_R as f32, 2, rgba(110, 115, 160, 200));
-    // knob follows the stick contact, clamped to the zone radius
-    let mut knob = (STICK_CX, STICK_CY);
-    for t in inp.touches.iter() {
-        let dx = t.x - STICK_CX;
-        let dy = t.y - STICK_CY;
-        if dx * dx + dy * dy <= STICK_R * STICK_R {
-            let m = ((dx * dx + dy * dy) as f32).sqrt();
-            let k = if m > STICK_R as f32 { STICK_R as f32 / m } else { 1.0 };
-            knob = (STICK_CX + (dx as f32 * k) as i32, STICK_CY + (dy as f32 * k) as i32);
-        }
-    }
+    // knob eases toward the stick contact (touch_state keeps the offset), so
+    // it glides between contacts and settles back to the center on release
+    let knob = (
+        STICK_CX + c.stick_knob.0.round() as i32,
+        STICK_CY + c.stick_knob.1.round() as i32,
+    );
     d.circle(knob.0, knob.1, 16.0, rgba(70, 76, 110, 220));
     d.ring(knob.0, knob.1, 16.0, 2, rgba(150, 160, 220, 200));
+    // pivot marker: where the stick finger first went down (floating stick)
+    if let Some((_, ax, ay)) = c.stick_anchor {
+        d.ring(ax, ay, 21.0, 1, rgba(150, 160, 220, 70));
+    }
 
     // ---- action buttons ----
     let atk_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_ATK.0, BTN_ATK.1, BTN_ATK.2));
@@ -1706,3 +1764,148 @@ fn panel_editor(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
 // ============================================================================
 // end of panels
 // ============================================================================
+
+// ============================================================================
+// Touch stick tests — the floating-stick classifier (touch_state) in isolation
+// ============================================================================
+#[cfg(test)]
+mod stick_tests {
+    use super::*;
+    use crate::client::Client;
+
+    fn inp(touches: Vec<Touch>) -> Inp {
+        Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: 0,
+            mouse_y: 0,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches,
+        }
+    }
+
+    fn near(a: (f32, f32), b: (f32, f32), eps: f32) -> bool {
+        (a.0 - b.0).abs() <= eps && (a.1 - b.1).abs() <= eps
+    }
+
+    /// A thumb landing inside the zone anchors there: the stick vector is
+    /// measured from the anchor, not the zone center.
+    #[test]
+    fn stick_anchors_at_touch_down() {
+        let mut c = Client::default();
+        // land 30 px above the zone center, drag 40 px right of the anchor
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY - 30 }]);
+        touch_state(&mut c, &i);
+        assert_eq!(c.stick_anchor, Some((1, STICK_CX, STICK_CY - 30)));
+        i.touches[0].x = STICK_CX + 40;
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        // anchor-relative: (40, 0)/R. A center-relative stick would carry the
+        // -30 px vertical offset (vy ≈ -0.48) instead of 0.
+        let ts = touch_state(&mut c, &i);
+        assert!(near(ts.stick, (40.0 / 62.0, 0.0), 0.01), "{:?}", ts.stick);
+    }
+
+    /// A finger dragged past the rim keeps the stick at full magnitude in the
+    /// drag direction instead of dropping it (hold-drag, no lift-off).
+    #[test]
+    fn stick_holds_past_the_rim() {
+        let mut c = Client::default();
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        touch_state(&mut c, &i);
+        i.touches[0].x = STICK_CX + 300; // way outside the zone
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        let ts = touch_state(&mut c, &i);
+        assert!(near(ts.stick, (1.0, 0.0), 0.01), "{:?}", ts.stick);
+        assert!(c.stick_anchor.is_some());
+    }
+
+    /// Releasing the stick finger clears the anchor and eases the vector and
+    /// knob back to zero — a glide to a stop, not a snap.
+    #[test]
+    fn stick_eases_out_on_release() {
+        let mut c = Client::default();
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        touch_state(&mut c, &i);
+        // drag 40 px off the anchor, let the vector settle
+        i.touches[0].x = STICK_CX + 40;
+        for _ in 0..15 {
+            touch_state(&mut c, &i);
+        }
+        assert!(c.stick_vec.0 > 0.5, "{}", c.stick_vec.0);
+        // finger up
+        i.touches.clear();
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        let ts = touch_state(&mut c, &i);
+        assert!(c.stick_anchor.is_none());
+        assert!(near(ts.stick, (0.0, 0.0), 0.02), "{:?}", ts.stick);
+        assert!(near(c.stick_knob, (0.0, 0.0), 2.0), "{:?}", c.stick_knob);
+    }
+
+    /// Tremor resting on the anchor is ignored (deadzone); past it the stick
+    /// ramps proportionally to the drag distance.
+    #[test]
+    fn stick_deadzone_and_ramp() {
+        let mut c = Client::default();
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        touch_state(&mut c, &i);
+        let ts = touch_state(&mut c, &i);
+        assert!(near(ts.stick, (0.0, 0.0), 0.001), "{:?}", ts.stick);
+        // 20 px out (0.32 of R): past the deadzone, partial magnitude
+        i.touches[0].x = STICK_CX + 20;
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        let ts = touch_state(&mut c, &i);
+        assert!(near(ts.stick, (20.0 / 62.0, 0.0), 0.01), "{:?}", ts.stick);
+    }
+
+    /// The knob eases toward the raw finger offset clamped to the rim — drag
+    /// far past the zone and the knob parks on the rim, not at the finger.
+    #[test]
+    fn knob_follows_and_clamps_to_rim() {
+        let mut c = Client::default();
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        touch_state(&mut c, &i);
+        i.touches[0].x = STICK_CX + 200;
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        assert!(near(c.stick_knob, (62.0, 0.0), 1.0), "{:?}", c.stick_knob);
+    }
+
+    /// A second finger landing in the zone while the stick is anchored does not
+    /// steal it; when the stick finger lifts, the zone finger takes over.
+    #[test]
+    fn stick_handoff_to_second_finger() {
+        let mut c = Client::default();
+        let mut i = inp(vec![
+            Touch { id: 1, x: STICK_CX, y: STICK_CY },
+            Touch { id: 2, x: STICK_CX + 20, y: STICK_CY },
+        ]);
+        touch_state(&mut c, &i);
+        assert_eq!(c.stick_anchor, Some((1, STICK_CX, STICK_CY)));
+        // stick finger lifts; the zone finger is promoted at its position
+        i.touches.retain(|t| t.id != 1);
+        touch_state(&mut c, &i);
+        assert_eq!(c.stick_anchor, Some((2, STICK_CX + 20, STICK_CY)));
+        // drag the promoted finger 30 px right of its anchor
+        i.touches[0].x = STICK_CX + 50;
+        for _ in 0..25 {
+            touch_state(&mut c, &i);
+        }
+        let ts = touch_state(&mut c, &i);
+        assert!(near(ts.stick, (30.0 / 62.0, 0.0), 0.01), "{:?}", ts.stick);
+    }
+}

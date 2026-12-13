@@ -248,6 +248,18 @@ pub struct Client {
     pub touch_on: bool,
     /// virtual keyboard open (name / chat entry)
     pub kb_open: bool,
+    /// Floating-stick anchor: the stick contact's id + the point the stick
+    /// finger first went down. The stick vector is measured from this point,
+    /// so a thumb landing anywhere in the zone drags a full-range stick;
+    /// cleared when that finger lifts.
+    pub stick_anchor: Option<(u32, i32, i32)>,
+    /// Smoothed stick vector (-1..1 per axis), eased toward the raw thumb
+    /// target every frame so direction changes and releases glide instead of
+    /// snapping (touch_state).
+    pub stick_vec: (f32, f32),
+    /// Smoothed knob offset from the stick zone center; touch_widgets draws
+    /// the knob here and it eases back to (0, 0) when the stick is released.
+    pub stick_knob: (f32, f32),
     // UI state for creation/selection screens
     pub creation_name_input: String,
     pub creation_cls_ui: u32,
@@ -333,6 +345,9 @@ impl Default for Client {
             rmb_edge: false,
             touch_on: false,
             kb_open: false,
+            stick_anchor: None,
+            stick_vec: (0.0, 0.0),
+            stick_knob: (0.0, 0.0),
             panel: 0,
             sel: -1,
             chat_lines: Vec::new(),
@@ -412,6 +427,9 @@ impl Client {
             rmb_edge: false,
             touch_on: false,
             kb_open: false,
+            stick_anchor: None,
+            stick_vec: (0.0, 0.0),
+            stick_knob: (0.0, 0.0),
             panel: 0,
             sel: -1,
             chat_lines: Vec::new(),
