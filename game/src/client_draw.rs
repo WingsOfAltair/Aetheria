@@ -203,7 +203,7 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
     match c.scene {
         Scene::Title => {
             for ch in &inp.chars {
-                if (*ch == '-' || ch.is_ascii_alphanumeric()) && c.char_name.len() < 12 {
+                if (*ch == '-' || ch.is_ascii_alphanumeric()) && c.char_name.len() < 25 {
                     c.char_name.push(*ch);
                 }
             }
@@ -213,13 +213,19 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
             return;
         }
         Scene::Creation => {
+            let mut edited = false;
             for ch in &inp.chars {
-                if ch.is_ascii_graphic() && c.creation_name_input.len() < 20 {
+                if ch.is_ascii_graphic() && c.creation_name_input.len() < 25 {
                     c.creation_name_input.push(*ch);
+                    edited = true;
                 }
             }
             if inp.backspace {
                 c.creation_name_input.pop();
+                edited = true;
+            }
+            if edited {
+                c.creation_err.clear();
             }
             return;
         }
@@ -626,8 +632,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
 /// already valid chars, so no graphic-only rule here.
 fn kb_push(c: &mut Client, ch: char) {
     match c.scene {
-        Scene::Creation if c.creation_name_input.len() < 20 => c.creation_name_input.push(ch),
-        Scene::Title if c.char_name.len() < 12 => c.char_name.push(ch),
+        // The 25-char cap lives inside the arm: a guarded arm used to fall
+        // through to the chat buffer below once the name hit the cap.
+        Scene::Creation => {
+            if c.creation_name_input.len() < 25 {
+                c.creation_name_input.push(ch);
+            }
+            c.creation_err.clear();
+        }
+        Scene::Title if c.char_name.len() < 25 => c.char_name.push(ch),
         Scene::Login => match c.auth_field {
             0 => { if c.account_name.len() < 20 { c.account_name.push(ch); } }
             1 => { if c.account_pass.len() < 32 { c.account_pass.push(ch); } }
@@ -642,14 +655,27 @@ fn kb_push(c: &mut Client, ch: char) {
 }
 fn kb_back(c: &mut Client) {
     match c.scene {
-        Scene::Creation => c.creation_name_input.pop(),
-        Scene::Title => c.char_name.pop(),
+        Scene::Creation => {
+            c.creation_name_input.pop();
+            c.creation_err.clear();
+        }
+        Scene::Title => {
+            c.char_name.pop();
+        }
         Scene::Login => match c.auth_field {
-            0 => c.account_name.pop(),
-            1 => c.account_pass.pop(),
-            _ => c.account_confirm.pop(),
+            0 => {
+                c.account_name.pop();
+            }
+            1 => {
+                c.account_pass.pop();
+            }
+            _ => {
+                c.account_confirm.pop();
+            }
         },
-        _ => c.chat_buf.pop(),
+        _ => {
+            c.chat_buf.pop();
+        }
     };
 }
 
@@ -944,6 +970,9 @@ fn creation_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList
     d.rect(90, 50, 300, 22, rgba(24, 26, 40, 255));
     d.recto(90, 50, 300, 22, 1, rgba(90, 95, 130, 255));
     d.text(96, 54, &c.creation_name_input, 1, rgba(235, 235, 250, 255));
+    if !c.creation_err.is_empty() {
+        d.text(400, 54, &c.creation_err, 1, rgba(255, 160, 90, 255));
+    }
 
     // class chips (5)
     d.text(30, 96, "class", 1, rgba(200, 200, 220, 255));

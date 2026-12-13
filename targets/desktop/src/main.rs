@@ -469,12 +469,12 @@ fn main() {
                     Ok(ws) => {
                         a.ws = Some(ws);
                         a.ws_err.clear();
-                        // the selection screen is the hub: request the
-                        // saved-character list when the socket opens (boot +
-                        // every reconnect). M_CREA_LIST lands on the selection
-                        // scene client-side, so the desktop boots into character
-                        // selection like the web build.
-                        a.client.send_select_chars();
+                        // Socket opened (boot + every reconnect): the
+                        // per-scene first send — off the login gate with a
+                        // live account session, re-sign in first so the
+                        // selection screen lists this account's characters
+                        // (the kick/drop unbound the account server-side).
+                        a.client.send_socket_open();
                     }
                     Err(e) => {
                         a.ws_err = e;

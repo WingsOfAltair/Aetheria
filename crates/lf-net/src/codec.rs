@@ -55,6 +55,7 @@ pub const M_LOGIN: u16 = 45; // c->s (account sign-in: u8 sub, user strf(24), pa
 pub const M_REGISTER: u16 = 46; // c->s (account sign-up: + confirm strf(32))
 pub const M_AUTH_RESULT: u16 = 47; // s->c (u8 sub, u8 ok, u8 code, user strf(24), msg strf(48))
 pub const M_LOGOUT: u16 = 48; // c->s (clear the socket's account; empty payload)
+pub const M_CREA_ERR: u16 = 49; // s->c (creation request rejected: reason strf(64))
 
 // Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
 pub const AUTH_OK: u8 = 0; // signed in

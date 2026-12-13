@@ -295,12 +295,13 @@ pub extern "C" fn a_net_set_open(open: u32) {
         if !a.ws_open {
             a.client.connected = false;
         } else {
-            // Request the saved-character list when the socket opens (boot +
-            // every reconnect). With the account gate the client sits on the
-            // login screen: the reply is stored but does NOT flip the scene
-            // (M_CREA_LIST only flips once signed in), and the post-auth
-            // request lists only the signed-in account's characters.
-            a.client.send_select_chars();
+            // Socket opened (boot + every reconnect): send_socket_open picks
+            // the first send per scene — off the login gate with a live
+            // account session it re-signs in first (the kick/drop unbound the
+            // account server-side), so the list comes back owner-filtered; on
+            // the login screen it requests the list as before (the reply is
+            // stored but does NOT flip the scene pre-auth).
+            a.client.send_socket_open();
         }
     }
 }
@@ -369,7 +370,7 @@ pub extern "C" fn a_up_buf_ptr() -> u32 {
 }
 
 /// Copy `len` bytes from the upload buffer into creation_name_input (the DOM
-/// creation screen's name input). Truncated to 20 bytes, like strf(20).
+/// creation screen's name input). Truncated to 25 bytes, the server's name limit.
 #[no_mangle]
 pub extern "C" fn a_set_name(len: u32) {
     unsafe {
@@ -380,7 +381,7 @@ pub extern "C" fn a_set_name(len: u32) {
         let mut seen = 0usize;
         a.client.creation_name_input.clear();
         for ch in lossy.chars() {
-            if seen + ch.len_utf8() > 20 {
+            if seen + ch.len_utf8() > 25 {
                 break;
             }
             a.client.creation_name_input.push(ch);

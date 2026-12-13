@@ -19,7 +19,7 @@ use lf_net::{
     encode_frame, encode_item, peek_frame,
     R, W,
     M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT,
-    M_CREA_DEL, M_CREA_DONE, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
+    M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
     M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
     M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE,
     M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL,
@@ -89,7 +89,7 @@ impl World {
     // ----- join / leave -----------------------------------------------------
     fn hello(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
-        let name = r.strf(20).trim().to_string();
+        let name = r.strf(32).trim().to_string();
         let cls = r.u8() as u32;
         let lvl = r.u16() as u32;
         let want_gm = r.u8() != 0;
@@ -104,7 +104,7 @@ impl World {
     fn crea_req(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
-        let name = r.strf(20).trim().to_string();
+        let name = r.strf(32).trim().to_string();
         let cls = r.u8() as u32;
         let _race = r.u8();
         let lvl = r.u16() as u32;
@@ -112,9 +112,30 @@ impl World {
         for _ in 0..9 {
             let _ = r.u16(); // creation stats — derived server-side
         }
-        if name.is_empty() || name.len() > 16 {
+        if name.is_empty() || name.len() > 25 {
             self.kick(slot, "bad name");
             return;
+        }
+        // A name ANOTHER account already owns is a taken name: answer inline
+        // with M_CREA_ERR so the creation screen can show the reason next to
+        // the name input — the shared join core below would kick the socket
+        // ("belongs to another account"), which reads as a fatal disconnect
+        // for what is a form error. Your own existing name still rejoins (the
+        // quick-join path rides this request).
+        if let Some(s) = &self.saves {
+            if let Some(owner) = s.owner_of(&name) {
+                if !owner.is_empty()
+                    && self.slot_account.get(&slot).map(|u| u != &owner).unwrap_or(false)
+                {
+                    println!("[auth] {name}: creation refused — belongs to {owner}");
+                    let mut w = W::new();
+                    w.strf(&format!("{name} belongs to another account"), 64);
+                    let mut f = Vec::new();
+                    encode_frame(M_CREA_ERR, &w.into_vec(), &mut f);
+                    self.send(slot, &f);
+                    return;
+                }
+            }
         }
         println!("[crea] {name}: join request (class {cls} level {lvl})");
         self.join_char(slot, &name, cls, lvl, want_gm);
@@ -226,8 +247,10 @@ impl World {
     }
 
     /// M_CREA_SEL — the selection screen's saved-character list request.
-    /// Signed-in slots get only their own characters; account-less sockets
-    /// (legacy / pre-auth) get the full list.
+    /// Signed-in slots get only their own characters; an account-less socket
+    /// gets an empty list — the old every-character reply leaked every
+    /// account's characters onto the selection screen (the reconnect-after-
+    /// kick dump); the client's session resume re-binds the account.
     fn crea_sel(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
@@ -244,7 +267,7 @@ impl World {
     fn crea_del(&mut self, slot: u32, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
-        let name = r.strf(20).trim().to_string();
+        let name = r.strf(32).trim().to_string();
         let mut owned = true;
         if let Some(s) = &self.saves {
             if let Some(owner) = s.owner_of(&name) {
@@ -268,8 +291,9 @@ impl World {
     }
 
     /// Encode the saved-character list reply (M_CREA_LIST, sub_id = 1).
-    /// `owner`: the signed-in account's characters; None = the legacy
-    /// every-character list.
+    /// `owner`: the signed-in account's characters; None = an account-less
+    /// socket — an empty list (the old every-character reply leaked every
+    /// account's characters).
     fn crea_list_reply(&mut self, slot: u32, offset: u32, owner: Option<&str>) {
         let mut w = W::new();
         w.u8(1); // sub_id = 1 (selection list)
@@ -281,19 +305,12 @@ impl World {
                 .skip(offset as usize)
                 .map(|(n, c, l, _seen)| (n, c, l))
                 .collect(),
-            (Some(s), None) => s
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .skip(offset as usize)
-                .map(|(n, c, l, _seen)| (n, c, l))
-                .collect(),
-            (None, _) => Vec::new(),
+            _ => Vec::new(),
         };
         w.u32(chars.len() as u32);
         for (name, cls, level) in chars {
             w.u32(0); // pid — the selection list carries no entity id
-            w.strf(&name, 20);
+            w.strf(&name, 32);
             w.u8(cls.min(255) as u8);
             w.u8(0); // race — derived server-side
             w.u8(level.min(255) as u8);
@@ -310,7 +327,12 @@ impl World {
     /// same-socket re-join, cross-socket takeover, saved-character lookup,
     /// spawn and full-state send.
     fn join_char(&mut self, slot: u32, name: &str, cls: u32, lvl: u32, want_gm: bool) {
-        if name.is_empty() || name.len() > 16 {
+        // Name limit: the server's 25-char cap (the wire field carries 32).
+        // The client validates the name inline on the creation screen
+        // (confirm_creation) — a typed over-length name shows "pick a shorter
+        // name" instead of landing here — so this kick only catches malformed
+        // or malicious clients.
+        if name.is_empty() || name.len() > 25 {
             self.kick(slot, "bad name");
             return;
         }
@@ -661,7 +683,7 @@ impl World {
         w.u8(3);
         w.u32(pid);
         if let Some(p) = self.sim.player(pid) {
-            w.strf(&p.name, 20);
+            w.strf(&p.name, 32);
             w.u8(p.cls as u8);
             w.u32(p.level);
             w.u32(p.xp);
@@ -714,7 +736,7 @@ impl World {
         w.u32(self.sim.players.len() as u32);
         for p in &self.sim.players {
             w.u32(p.id);
-            w.strf(&p.name, 20);
+            w.strf(&p.name, 32);
             w.u8(p.cls as u8);
             w.u32(p.zone);
             w.u8(p.level.min(255) as u8);
@@ -1003,13 +1025,10 @@ fn client_loop(stream: TcpStream, world: Arc<Mutex<World>>, in_tx: Sender<Inboun
         let mut g = world.lock().unwrap();
         // clone: the read loop keeps a sender for the idle keepalive ping
         g.clients.insert(slot, out_tx.clone());
-        // Push the saved-character list the moment the socket upgrades: every
-        // client (web + desktop) has the list in hand without a request
-        // round-trip. With the account gate the client sits on the login
-        // screen until it signs in (M_CREA_LIST no longer flips the scene
-        // pre-auth), and the post-auth request lists only that account's
-        // characters — this boot push is the legacy list, stored, not shown.
-        g.crea_list_reply(slot, 0, None);
+        // No boot push: the socket-open list request (send_socket_open) is the
+        // one source of the list — the server-pushed legacy every-character
+        // list leaked every account's characters onto the selection screen
+        // when a kicked client reconnected.
     }
     let writer_stream = stream.try_clone().unwrap();
     let writer = thread::spawn(move || {

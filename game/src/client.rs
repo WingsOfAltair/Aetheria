@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::Item;
@@ -267,6 +267,10 @@ pub struct Client {
     pub stick_knob: (f32, f32),
     // UI state for creation/selection screens
     pub creation_name_input: String,
+    /// inline message on the creation screen (name validation): set by
+    /// confirm_creation when the resolved name is blank or over the server's
+    /// 25-char name limit; cleared by typing or by a successful send
+    pub creation_err: String,
     pub creation_cls_ui: u32,
     pub creation_race: u32,
     pub creation_stats: (u16, u16, u16, u16, u16, u16, u16, u16, u16),
@@ -294,6 +298,12 @@ pub struct Client {
     pub signed_in: bool,
     /// the signed-in account name (selection screen header)
     pub signed_in_as: String,
+    /// credentials of the live account session, committed on auth OK. A kick
+    /// or a drop unbinds the account server-side; the fresh socket re-signs
+    /// in with these (send_socket_open) so the selection screen lists this
+    /// account's characters — not the legacy every-character list.
+    pub session_user: String,
+    pub session_pass: String,
     // UI state
     pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor
     pub sel: i32,
@@ -388,6 +398,9 @@ impl Default for Client {
             auth_msg: String::new(),
             signed_in: false,
             signed_in_as: String::new(),
+            session_user: String::new(),
+            session_pass: String::new(),
+            creation_err: String::new(),
             creation_name_input: String::new(),
             creation_race: 0,
             creation_stats: (50, 50, 50, 50, 50, 50, 50, 50, 50),
@@ -478,6 +491,9 @@ impl Client {
             auth_msg: String::new(),
             signed_in: false,
             signed_in_as: String::new(),
+            session_user: String::new(),
+            session_pass: String::new(),
+            creation_err: String::new(),
             creation_name_input: String::new(),
             creation_race: 0,
             creation_stats: (50, 50, 50, 50, 50, 50, 50, 50, 50),
@@ -501,7 +517,7 @@ impl Client {
 
     pub fn send_hello(&mut self, name: &str, cls: u32, level: u32, gm: bool) {
         let mut w = W::new();
-        w.strf(name, 20);
+        w.strf(name, 32);
         w.u8(cls.min(2) as u8);
         w.u16(level as u16);
         w.u8(if gm { 1 } else { 0 });
@@ -512,7 +528,7 @@ impl Client {
     pub fn send_create_char(&mut self) {
         let mut w = W::new();
         w.u8(0); // sub_id = 0 (full)
-        // name (strf 20) — the creation form / selection card types into
+        // name (strf 32) — the creation form / selection card types into
         // creation_name_input and takes priority; the title screen's quick
         // name (char_name) is the fallback, then the default join name.
         let name = if !self.creation_name_input.is_empty() {
@@ -522,7 +538,7 @@ impl Client {
         } else {
             "adventurer".to_string()
         };
-        w.strf(&name, 20);
+        w.strf(&name, 32);
         // class (u8)
         w.u8(self.creation_cls_ui as u8);
         // race (u8)
@@ -556,13 +572,32 @@ impl Client {
         self.send_raw(M_CREA_SEL, &w.b);
     }
 
+    /// Socket opened (boot or reconnect) — the target's per-scene first send.
+    /// Off the login gate with a live account session, re-sign in first: a
+    /// kick or a drop unbound the account server-side, and without the re-bind
+    /// the selection screen would list every character on the server (the
+    /// legacy every-character list) instead of this account's own. The
+    /// M_AUTH_RESULT pulls the owner-filtered list (apply_auth_result sends
+    /// the post-auth request).
+    pub fn send_socket_open(&mut self) {
+        if self.scene != Scene::Login && !self.session_user.is_empty() {
+            let mut w = W::new();
+            w.u8(0);
+            w.strf(&self.session_user, 24);
+            w.strf(&self.session_pass, 32);
+            self.send_raw(M_LOGIN, &w.b);
+            return;
+        }
+        self.send_select_chars();
+    }
+
     /// Send a delete request for a saved character (selection screen's
     /// Delete button). The server drops it from all five tables and replies
     /// M_CREA_LIST, so the card list refreshes without a second request.
     pub fn send_delete_char(&mut self, name: &str) {
         let mut w = W::new();
         w.u8(0); // sub_id = 0 (full)
-        w.strf(name, 20);
+        w.strf(name, 32);
         self.send_raw(M_CREA_DEL, &w.b);
     }
 
@@ -580,6 +615,7 @@ impl Client {
     pub fn go_to_creation(&mut self) {
         self.scene = Scene::Creation;
         self.creation_name_input.clear();
+        self.creation_err.clear();
         self.creation_cls = 0;
         self.creation_cls_ui = 0;
         self.creation_race = 0;
@@ -633,9 +669,12 @@ impl Client {
     }
 
     /// LOG OUT on the selection screen: tell the server to drop the socket's
-    /// account and return to the login screen.
+    /// account and return to the login screen. The stored session credentials
+    /// go too — the login gate re-authenticates from here.
     pub fn log_out(&mut self) {
         self.send_raw(M_LOGOUT, &[]);
+        self.session_user.clear();
+        self.session_pass.clear();
         self.go_to_login();
     }
 
@@ -667,8 +706,32 @@ impl Client {
         }
     }
 
-    /// Confirm character creation (send to server).
+    /// Confirm character creation (send to server). The name is validated
+    /// inline first: the server kicks the socket on a bad name ("bad name") —
+    /// a fatal-looking disconnect for what is a form error. A blank name, one
+    /// over the server's 25-char limit, or one this account already owns shows
+    /// the message next to the name input instead of dropping the connection.
+    /// A name ANOTHER account owns never reaches this check — the client only
+    /// knows its own roster — the server answers M_CREA_ERR for that.
     pub fn confirm_creation(&mut self) {
+        let name = self.creation_name_input.trim().to_string();
+        if name.is_empty() {
+            self.creation_err = "name: required".into();
+            return;
+        }
+        if name.len() > 25 {
+            self.creation_err = "pick a shorter name (25 chars max)".into();
+            return;
+        }
+        if self
+            .selection_chars
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&name))
+        {
+            self.creation_err = "name: already taken".into();
+            return;
+        }
+        self.creation_err.clear();
         self.send_create_char();
     }
 
@@ -713,12 +776,12 @@ impl Client {
         match r.u8() {
             0 => {
                 // Full character record from server (creation complete or selection response).
-                // Fields: sub_id, pid, name (strf 20), cls, race, level, gm, xp, gold,
+                // Fields: sub_id, pid, name (strf 32), cls, race, level, gm, xp, gold,
                 //          hp, maxhp, mp, maxmp, atk, def, spd, crit, dodge, heal, mana,
                 //          enchant, val, inventory items, equipment slots, quests, etc.
                 // For the selection screen, we just need name, cls, race, level, gm, stats.
                 let _pid = r.u32();
-                let name = r.strf(20);
+                let name = r.strf(32);
                 let cls = r.u8() as u32;
                 let race = r.u8() as u32;
                 let level = r.u8() as u32;
@@ -759,12 +822,12 @@ impl Client {
             }
             1 => {
                 // Selection list response.
-                // Fields: sub_id, count, then for each: pid, name (strf 20), cls, race, level, gm, xp, gold.
+                // Fields: sub_id, count, then for each: pid, name (strf 32), cls, race, level, gm, xp, gold.
                 let count = r.u32() as usize;
                 self.selection_chars.clear();
                 for _ in 0..count {
                     let _pid = r.u32();
-                    let name = r.strf(20);
+                    let name = r.strf(32);
                     let cls = r.u8() as u32;
                     let race = r.u8() as u32;
                     let level = r.u8() as u32;
@@ -990,9 +1053,11 @@ impl Client {
                 self.kicked = r.strf(64);
                 self.connected = false;
                 // The kick ended the session: drop the auth state so the
-                // reconnecting client lands on the login gate — the boot
-                // push M_CREA_LIST won't flip a signed-out client into
-                // Selection (see the M_CREA_LIST scene gate).
+                // reconnecting client lands on the login gate (see the
+                // M_CREA_LIST scene gate). The stored session credentials
+                // survive — send_socket_open re-binds the account on the
+                // fresh socket, so the selection screen comes back
+                // owner-filtered instead of listing everyone's characters.
                 self.scene = Scene::Login;
                 self.signed_in = false;
                 self.signed_in_as.clear();
@@ -1006,6 +1071,19 @@ impl Client {
                 // Character creation complete — transition to world.
                 self.scene = Scene::World;
             }
+            M_CREA_ERR => {
+                // Creation request rejected server-side: the name belongs to
+                // another account. Show the reason on the creation screen —
+                // the shared join core used to kick the socket for this, which
+                // read as a fatal disconnect for what is a form error.
+                let mut r = R::new(p);
+                let reason = r.strf(64);
+                self.creation_err = if reason.is_empty() {
+                    "creation: rejected".into()
+                } else {
+                    reason
+                };
+            }
             M_AUTH_RESULT=> {
                 // Account gate verdict: ok flips signed_in and pulls this
                 // account's character list; a failure shows the message under
@@ -1013,8 +1091,8 @@ impl Client {
                 self.apply_auth_result(p);
             }
             M_CREA_LIST => {
-                // Character selection list — parse and store. Gate: the server
-                // pushes one the moment the socket opens (legacy list) while
+                // Character selection list — parse and store. Gate: the
+                // socket-open list request (send_socket_open) can land while
                 // the client still sits on the login screen, so an
                 // unauthenticated list is stored but does NOT flip the scene;
                 // the post-auth list (signed_in) does, along with delete
@@ -1053,6 +1131,16 @@ impl Client {
         if ok != 0 {
             self.signed_in = true;
             self.signed_in_as = user;
+            // Commit the session credentials: a kick or a drop unbinds the
+            // account server-side, and the fresh socket re-signs in with
+            // these (send_socket_open) so the list comes back owner-filtered.
+            // account_pass is still the freshly typed password here (it is
+            // cleared below); a session resume leaves it empty and keeps the
+            // stored one.
+            self.session_user = self.signed_in_as.clone();
+            if !self.account_pass.is_empty() {
+                self.session_pass=self.account_pass.clone();
+            }
             self.account_name.clear();
             self.account_pass.clear();
             self.account_confirm.clear();
@@ -1158,7 +1246,7 @@ impl Client {
     fn apply_self(&mut self, mut r: R) {
         let pid = r.u32();
         self.me = pid;
-        self.name = r.strf(20);
+        self.name = r.strf(32);
         self.cls = r.u8() as u32;
         self.level = r.u32();
         self.xp = r.u32();
@@ -1204,7 +1292,7 @@ impl Client {
         self.players.clear();
         for _ in 0..n {
             let id = r.u32();
-            let name = r.strf(20);
+            let name = r.strf(32);
             let cls = r.u8() as u32;
             let zone = r.u32();
             let level = r.u8() as u32;
@@ -1601,4 +1689,136 @@ pub fn rarity_color(r: &u32) -> &u32 {
 #[allow(dead_code)]
 fn _hmap_keep() -> HashMap<u32, u32> {
     HashMap::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// tx queue -> (msg id, payload)
+    fn frames(c: &Client) -> Vec<(u16, Vec<u8>)> {
+        c.tx
+            .iter()
+            .map(|f| {
+                let id = u16::from_le_bytes([f[0], f[1]]);
+                (id, f[4..].to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn confirm_creation_rejects_blank_name() {
+        let mut c = Client::default();
+        c.creation_name_input = "   ".into();
+        c.confirm_creation();
+        assert!(!c.creation_err.is_empty());
+        assert!(c.tx.is_empty());
+    }
+
+    #[test]
+    fn confirm_creation_accepts_a_25_char_name() {
+        let mut c = Client::default();
+        // 25 chars — exactly the server's name limit
+        c.creation_name_input = "NegativeParticleDetection".into();
+        c.confirm_creation();
+        assert!(c.creation_err.is_empty());
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_CREA_REQ);
+        // name field: strf(32) at payload offset 1 (after the sub_id byte)
+        assert_eq!(&f[0].1[1..33], b"NegativeParticleDetection\0\0\0\0\0\0\0");
+    }
+
+    #[test]
+    fn confirm_creation_rejects_over_length_names() {
+        let mut c = Client::default();
+        // 26 chars — over the server's 25-char limit: the message shows on the
+        // creation screen instead of the socket being kicked ("bad name")
+        c.creation_name_input = "NegativeParticleDetections".into();
+        c.confirm_creation();
+        assert!(!c.creation_err.is_empty());
+        assert!(c.tx.is_empty());
+    }
+
+    #[test]
+    fn confirm_creation_rejects_a_taken_name() {
+        let mut c = Client::default();
+        // the account already owns a character with this name — the check is
+        // case-insensitive, "hero" and "Hero" are the same name
+        c.selection_chars.push(CharDef {
+            name: "Hero".into(),
+            cls: 0,
+            level: 1,
+            gm: false,
+            race: 0,
+            stats: (50, 50, 50, 50, 50, 50, 50, 50, 50),
+        });
+        c.creation_name_input = "hero".into();
+        c.confirm_creation();
+        assert_eq!(c.creation_err, "name: already taken");
+        assert!(c.tx.is_empty());
+    }
+
+    #[test]
+    fn confirm_creation_rejects_an_empty_name() {
+        let mut c = Client::default();
+        // nothing typed: the form must not fall back to char_name/"adventurer"
+        c.creation_name_input = "".into();
+        c.confirm_creation();
+        assert_eq!(c.creation_err, "name: required");
+        assert!(c.tx.is_empty());
+    }
+
+    #[test]
+    fn send_socket_open_resumes_a_live_session() {
+        let mut c = Client::default();
+        c.scene = Scene::Selection;
+        c.session_user = "hero".into();
+        c.session_pass = "***".into();
+        c.send_socket_open();
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_LOGIN);
+        // user strf(24): payload offset 1 carries the account name
+        assert_eq!(&f[0].1[1..5], b"hero");
+    }
+
+    #[test]
+    fn send_socket_open_requests_the_list_without_a_session() {
+        let mut c = Client::default();
+        c.scene = Scene::Login;
+        c.send_socket_open();
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_CREA_SEL);
+    }
+
+    #[test]
+    fn auth_ok_commits_the_session_credentials() {
+        let mut c = Client::default();
+        c.account_name = "hero".into();
+        c.account_pass = "***".into();
+        let mut w = W::new();
+        w.u8(0); // sub
+        w.u8(1); // ok
+        w.u8(0); // code
+        w.strf("hero", 24);
+        w.strf("", 48);
+        c.apply_auth_result(&w.b);
+        assert!(c.signed_in);
+        assert_eq!(c.session_user, "hero");
+        assert_eq!(c.session_pass, "***");
+        // the post-auth list request went out
+        assert!(frames(&c).iter().any(|(id, _)| *id == M_CREA_SEL));
+    }
+
+    #[test]
+    fn log_out_clears_the_session() {
+        let mut c = Client::default();
+        c.session_user = "hero".into();
+        c.session_pass = "***".into();
+        c.log_out();
+        assert!(c.session_user.is_empty());
+        assert!(c.session_pass.is_empty());
+    }
 }
