@@ -1,0 +1,12 @@
+{
+  "name": "rpg-engine",
+  "version": "1.0.0",
+  "description": "Lumenforge 2D RPG engine + Aetheria: an online multiplayer 2D action-RPG (authoritative Node server, shared deterministic world sim, zero dependencies).",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node test/smoke.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

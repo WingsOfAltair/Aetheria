@@ -1,0 +1,10 @@
+[package]
+name = "lf-rpg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lumenforge RPG layer: classes, monsters, items, quests, crafting, buildings, enchant, AI"
+
+[dependencies]
+lf-core = { path = "../lf-core" }
+lf-world = { path = "../lf-world" }

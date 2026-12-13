@@ -1,0 +1,1459 @@
+//! ============================================================================
+//! LUMENFORGE ENGINE — lf-game::client_draw
+//! Shared renderer: world view, KO-style glows, HUD, minimap, panels.
+//! Deterministic + std-only: used by desktop (Win32) and web (WASM) targets.
+//! ============================================================================
+
+use lf_core::{DrawList, Font, ImageStore, rgba, mix};
+use lf_world::{
+    B_ARENA, B_COURT, B_DESERT, B_FOREST, B_GRASS, B_INNER, B_PLAZA, B_ROAD, B_SNOW, B_STONE, B_SWAMP, B_WATER,
+    D_BUSH, D_CACTUS, D_CAMPFIRE, D_CASTLE_TOWER, D_CASTLE_WALL, D_DOOR, D_FLOWER, D_FENCE, D_FLAGPOLE, D_NONE,
+    D_PILLAR, D_REED, D_ROCK, D_ROOF_A, D_ROOF_B, D_ROOF_C, D_SAVECRYSTAL, D_SIGN, D_SNOWBUSH, D_TENT, D_TREE1, D_TREE2, D_WALL_A, D_WELL,
+    N_GEM, N_HERB, N_IRON, N_SLIME, N_STONE, N_WOOD,
+};
+use lf_rpg::{abilities, xp_to_next, BUILDS, RECIPES, SHOP_STOCK, QUESTS, can_craft, monster};
+use lf_rpg::Recipe;
+
+use super::client::{Client, CItem, CPlayer, Scene, TILE, rarity_color};
+
+// ---------------------------------------------------------------------------
+// Per-frame input snapshot (targets fill this; ASCII letters/digits pass through)
+// ---------------------------------------------------------------------------
+pub const K_UP: u32 = 200;
+pub const K_DOWN: u32 = 201;
+pub const K_LEFT: u32 = 202;
+pub const K_RIGHT: u32 = 203;
+pub const K_F9: u32 = 204;
+pub const K_ESCAPE: u32 = 27;
+
+pub struct Inp {
+    pub keys: [bool; 256],
+    pub keys_prev: [bool; 256],
+    /// key-down events latched by the target since the previous frame
+    /// (catches fast keydown/keyup pairs that both arrive between frames)
+    pub edges: [bool; 256],
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub lmb: bool,
+    pub rmb: bool,
+    pub lmb_edge: bool,
+    pub rmb_edge: bool,
+    /// printable chars received this frame (name/chat entry)
+    pub chars: Vec<char>,
+    pub backspace: bool,
+}
+impl Inp {
+    pub fn down(&self, k: u32) -> bool {
+        (k as usize) < 256 && self.keys[k as usize]
+    }
+    pub fn edge(&self, k: u32) -> bool {
+        (k as usize) < 256
+            && (self.edges[k as usize] || (self.keys[k as usize] && !self.keys_prev[k as usize]))
+    }
+}
+
+const CLS_NAMES: [&str; 3] = ["WARRIOR", "MAGE", "ARCHER"];
+/// Five-class names (creation chips + selection cards).
+const CLS_NAMES5: [&str; 5] = ["WARRIOR", "MAGE", "ROGUE", "CLERIC", "RANGER"];
+/// Five-race names (creation chips).
+const RACE_NAMES5: [&str; 5] = ["HUMAN", "ELF", "DWARF", "ORC", "HALFLING"];
+fn cls_color(c: u32) -> u32 {
+    match c {
+        0 => rgba(190, 70, 60, 255),
+        1 => rgba(80, 110, 210, 255),
+        2 => rgba(90, 170, 80, 255),
+        3 => rgba(200, 160, 60, 255),
+        4 => rgba(80, 180, 180, 255),
+        _ => rgba(90, 170, 80, 255),
+    }
+}
+fn biome_color(b: u8) -> u32 {
+    match b {
+        B_GRASS => rgba(56, 112, 58, 255),
+        B_FOREST => rgba(38, 86, 50, 255),
+        B_DESERT => rgba(198, 178, 116, 255),
+        B_SNOW => rgba(206, 214, 226, 255),
+        B_SWAMP => rgba(70, 86, 56, 255),
+        B_WATER => rgba(34, 62, 128, 255),
+        B_ROAD => rgba(148, 130, 98, 255),
+        B_PLAZA => rgba(166, 158, 148, 255),
+        B_COURT => rgba(148, 140, 128, 255),
+        B_STONE => rgba(72, 72, 82, 255),
+        B_ARENA => rgba(104, 50, 46, 255),
+        B_INNER => rgba(96, 84, 70, 255),
+        _ => rgba(80, 80, 80, 255),
+    }
+}
+fn deco_color(d: u8) -> u32 {
+    match d {
+        D_TREE1 => rgba(30, 70, 34, 255),
+        D_TREE2 => rgba(40, 84, 40, 255),
+        D_ROCK => rgba(110, 110, 118, 255),
+        D_CACTUS => rgba(70, 130, 70, 255),
+        D_SNOWBUSH => rgba(150, 190, 210, 255),
+        D_REED => rgba(90, 130, 80, 255),
+        D_FLOWER => rgba(220, 140, 190, 255),
+        D_BUSH => rgba(46, 100, 52, 255),
+        D_FENCE => rgba(140, 110, 70, 255),
+        D_ROOF_A => rgba(150, 60, 50, 255),
+        D_ROOF_B => rgba(70, 90, 150, 255),
+        D_ROOF_C => rgba(130, 100, 60, 255),
+        D_WALL_A => rgba(90, 84, 78, 255),
+        D_DOOR => rgba(60, 44, 30, 255),
+        D_CASTLE_WALL => rgba(100, 96, 100, 255),
+        D_CASTLE_TOWER => rgba(84, 80, 88, 255),
+        D_WELL => rgba(90, 92, 100, 255),
+        D_SIGN => rgba(150, 120, 80, 255),
+        D_CAMPFIRE => rgba(200, 120, 40, 255),
+        D_SAVECRYSTAL => rgba(90, 220, 230, 255),
+        D_PILLAR => rgba(120, 116, 124, 255),
+        D_TENT => rgba(140, 120, 90, 255),
+        _ => rgba(0, 0, 0, 0),
+    }
+}
+fn node_color(ty: u8) -> u32 {
+    match ty {
+        N_WOOD => rgba(150, 110, 60, 255),
+        N_STONE => rgba(130, 130, 138, 255),
+        N_IRON => rgba(200, 120, 90, 255),
+        N_HERB => rgba(110, 200, 110, 255),
+        N_SLIME => rgba(120, 220, 160, 255),
+        N_GEM => rgba(190, 120, 230, 255),
+        _ => rgba(200, 200, 200, 255),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main per-frame entry
+// ---------------------------------------------------------------------------
+/// Advance + render one frame. `dt` in seconds.
+pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    handle_input(c, inp, vw, vh);
+    c.update(1.0 / 60.0);
+
+    if !c.kicked.is_empty() {
+        kick_screen(c, inp, vw, vh, d);
+        return;
+    }
+    // UI scenes are drawn by the shared renderer: desktop blits every scene,
+    // the web clears the DIB and lets the DOM screens draw over it.
+    match c.scene {
+        Scene::Title => title(c, inp, vw, vh, d),
+        Scene::Selection => selection_screen(c, inp, vw, vh, d),
+        Scene::Creation => creation_screen(c, inp, vw, vh, d),
+        Scene::World => {
+            world(c, inp, vw, vh, d);
+            hud(c, inp, vw, vh, d);
+            panel(c, inp, vw, vh, d);
+        }
+    }
+}
+
+fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32) {
+    // chat entry (panel 4)
+    if c.panel == 4 {
+        for ch in &inp.chars {
+            if ch.is_ascii_graphic() && c.chat_buf.len() < 80 {
+                c.chat_buf.push(*ch);
+            }
+        }
+        if inp.backspace {
+            c.chat_buf.pop();
+        }
+        if inp.edge(13) {
+            let msg = c.chat_buf.clone();
+            c.chat_buf.clear();
+            if !msg.is_empty() {
+                c.send_chat(&msg);
+            }
+            c.panel = 0;
+        }
+        if inp.edge(K_ESCAPE) {
+            c.chat_buf.clear();
+            c.panel = 0;
+        }
+        return;
+    }
+    // UI scenes: text entry into the active screen's field. The selection
+    // screen has no text field (cards + buttons only).
+    match c.scene {
+        Scene::Title => {
+            for ch in &inp.chars {
+                if (*ch == '-' || ch.is_ascii_alphanumeric()) && c.char_name.len() < 12 {
+                    c.char_name.push(*ch);
+                }
+            }
+            if inp.backspace {
+                c.char_name.pop();
+            }
+            return;
+        }
+        Scene::Creation => {
+            for ch in &inp.chars {
+                if ch.is_ascii_graphic() && c.creation_name_input.len() < 20 {
+                    c.creation_name_input.push(*ch);
+                }
+            }
+            if inp.backspace {
+                c.creation_name_input.pop();
+            }
+            return;
+        }
+        Scene::Selection => return,
+        Scene::World => {}
+    }
+    // movement
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    if inp.down(119) || inp.down(87) || inp.down(K_UP) {
+        dy -= 1.0;
+    }
+    if inp.down(115) || inp.down(83) || inp.down(K_DOWN) {
+        dy += 1.0;
+    }
+    if inp.down(97) || inp.down(65) || inp.down(K_LEFT) {
+        dx -= 1.0;
+    }
+    if inp.down(100) || inp.down(68) || inp.down(K_RIGHT) {
+        dx += 1.0;
+    }
+    if c.panel == 0 && c.me != 0 {
+        c.move_dir = (dx, dy);
+    } else {
+        c.move_dir = (0.0, 0.0);
+    }
+    // facing toward mouse (world px)
+    if let Some(mp) = c.my() {
+        let wx = inp.mouse_x as f32 + c.cam_x as f32 - _vw as f32 / 2.0;
+        let wy = inp.mouse_y as f32 + c.cam_y as f32 - _vh as f32 / 2.0;
+        let px = mp.x * TILE as f32;
+        let py = mp.y * TILE as f32;
+        if (wx - px).abs() > 4.0 || (wy - py).abs() > 4.0 {
+            c.facing = (wy - py).atan2(wx - px);
+        }
+    }
+    c.mouse_x = inp.mouse_x;
+    c.mouse_y = inp.mouse_y;
+    c.lmb = inp.lmb;
+    c.rmb = inp.rmb;
+    c.lmb_edge = inp.lmb_edge;
+    c.rmb_edge = inp.rmb_edge;
+    // hotkeys
+    if inp.edge(105) {
+        c.panel = if c.panel == 1 { 0 } else { 1 };
+    } else if inp.edge(113) {
+        c.panel = if c.panel == 2 { 0 } else { 2 };
+    } else if inp.edge(99) {
+        c.panel = if c.panel == 3 { 0 } else { 3 };
+    } else if inp.edge(116) {
+        c.panel = if c.panel == 4 { 0 } else { 4 };
+        if c.panel == 4 {
+            c.chat_buf.clear();
+        }
+    } else if inp.edge(103) {
+        if is_gm(c) {
+            c.panel = if c.panel == 5 { 0 } else { 5 };
+        }
+    } else if inp.edge(104) {
+        c.panel = if c.panel == 6 { 0 } else { 6 };
+    } else if inp.edge(121) {
+        c.panel = if c.panel == 7 { 0 } else { 7 };
+    } else if inp.edge(98) {
+        c.panel = if c.panel == 9 { 0 } else { 9 };
+    } else if inp.edge(K_F9) {
+        if is_gm(c) {
+            c.panel = if c.panel == 8 { 0 } else { 8 };
+        }
+    } else if inp.edge(114) {
+        // quick-use first consumable
+        if let Some(i) = c.inv.iter().position(|it| it.kind == 1) {
+            c.send_item_use(i as u8);
+        }
+    } else if (inp.edge(49) || inp.edge(50) || inp.edge(51)) && c.panel == 0 {
+        let slot = if inp.edge(49) { 0 } else if inp.edge(50) { 1 } else { 2 };
+        c.send_ability(slot);
+    } else if inp.edge(K_ESCAPE) {
+        c.panel = 0;
+        c.sel = -1;
+    } else if inp.edge(102) {
+        // F: save at camp/chest
+        if near_build(c, 4) || near_build(c, 0) {
+            c.send_save_req();
+        }
+    }
+}
+
+fn is_gm(c: &Client) -> bool {
+    c.my().map(|p| p.gm).unwrap_or(false) || c.name.to_lowercase().starts_with("gm_")
+}
+fn near_build(c: &Client, kind: u8) -> bool {
+    let mp = match c.my() {
+        Some(p) => p,
+        None => return false,
+    };
+    c.buildings.iter().any(|b| {
+        b.kind == kind
+            && (b.x as f32 - mp.x).abs() < 3.0
+            && (b.y as f32 - mp.y).abs() < 3.0
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Title screen
+// ---------------------------------------------------------------------------
+fn title(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // Boot/connecting screen. The list request goes out when the socket opens
+    // (target-side); M_CREA_LIST lands on the selection scene client-side.
+    // ENTER / click re-requests the list (useful when the server is slow).
+    if inp.edge(13) || inp.lmb_edge {
+        c.send_select_chars();
+    }
+    // Self-heal: while the socket is open but we're still parked here (the
+    // list reply was lost in flight, or the user backed out to the title),
+    // re-request the saved-character list every 2 s so the hub screen always
+    // comes back without a click.
+    if c.connected && (c.t % 2.0) < (1.0 / 60.0) as f32 {
+        c.send_select_chars();
+    }
+
+    d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
+    d.glow(vw / 2, vh / 3, 260.0, rgba(90, 70, 160, 255), 0.35);
+    d.glow(vw / 2, vh / 3, 120.0, rgba(140, 120, 220, 255), 0.25);
+    d.textc(vw / 2, vh / 3 - 60, "A E T H E R I A", 4, rgba(225, 220, 255, 255));
+    d.textc(vw / 2, vh / 3 + 4, "an online action-RPG engine — 20 Hz authoritative server", 1, rgba(140, 140, 170, 255));
+
+    let st = if c.tx.is_empty() && !c.connected {
+        "connecting to ws://localhost:1337 ..."
+    } else {
+        "loading characters ..."
+    };
+    d.textc(vw / 2, vh / 3 + 28, st, 1, rgba(255, 200, 90, 255));
+    d.textc(vw / 2, vh - 44, "I=inv  Q=quests  C=craft  H=shop  T=chat  G=gm  F9=editor  R=potion  1/2/3=skills", 1, rgba(120, 120, 150, 255));
+}
+
+// ---------------------------------------------------------------------------
+// Character selection screen (the hub: pick / create / delete a saved char)
+// ---------------------------------------------------------------------------
+fn selection_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let per = (c.selection_chars_per_page as usize).max(1);
+    let count = c.selection_chars.len();
+    let pages = ((count + per - 1) / per).max(1);
+    let page = (c.selection_page as usize % pages).min(pages - 1);
+    let start = page * per;
+
+    // ---- keyboard ----
+    if inp.edge(K_LEFT) {
+        c.selection_page = ((page + pages - 1) % pages) as u32;
+    }
+    if inp.edge(K_RIGHT) {
+        c.selection_page = ((page + 1) % pages) as u32;
+    }
+    if inp.edge(13) {
+        c.confirm_selection();
+    }
+
+    // ---- background + header ----
+    d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
+    d.glow(vw / 2, vh / 3, 260.0, rgba(90, 70, 160, 255), 0.35);
+    d.text(30, 14, "CHARACTER SELECTION", 1, rgba(225, 220, 255, 255));
+    let pi = format!("page {} / {}", page + 1, pages);
+    d.text(790, 14, &pi, 1, rgba(140, 140, 170, 255));
+
+    // ---- buttons row (fn btn draws + returns clicked) ----
+    let b_new = btn(c, inp, 30, 44, 90, 28, "NEW", d);
+    let b_del = btn(c, inp, 130, 44, 100, 28, "DELETE", d);
+    let b_prev = btn(c, inp, 240, 44, 84, 28, "< PREV", d);
+    let b_next = btn(c, inp, 334, 44, 84, 28, "NEXT >", d);
+    let b_back = btn(c, inp, 428, 44, 84, 28, "BACK", d);
+    let b_enter = btn(c, inp, 700, 44, 230, 28, "ENTER WORLD", d);
+
+    // ---- cards: 4 per row, 2 rows ----
+    let n = per.min(count.saturating_sub(start));
+    for k in 0..n {
+        let row = k / 4;
+        let col = k % 4;
+        let x = 24 + col as i32 * 224;
+        let y = 96 + row as i32 * 200;
+        let sel = c.selection_sel as usize == start + k;
+        d.rect(x, y, 216, 192, rgba(24, 26, 40, 255));
+        d.recto(x, y, 216, 192, if sel { 2 } else { 1 }, if sel { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+        let cd = &c.selection_chars[start + k];
+        d.textc(x + 108, y + 20, &cd.name, 1, rgba(235, 235, 250, 255));
+        d.textc(x + 108, y + 52, CLS_NAMES5[(cd.cls as usize) % 5], 1, cls_color(cd.cls));
+        d.textc(x + 108, y + 74, &format!("Level {}{}", cd.level, if cd.gm { "  GM" } else { "" }), 1, rgba(150, 150, 175, 255));
+        // click a card to pick it
+        if inp.lmb_edge {
+            let (mx, my) = (inp.mouse_x, inp.mouse_y);
+            if mx >= x && mx < x + 216 && my >= y && my < y + 192 {
+                c.selection_sel = (start + k) as u32;
+            }
+        }
+    }
+    if count == 0 {
+        d.textc(vw / 2, 250, "no characters saved yet", 1, rgba(140, 140, 170, 255));
+        d.textc(vw / 2, 274, "click NEW to create one", 1, rgba(140, 140, 170, 255));
+    }
+
+    // ---- apply button actions ----
+    if b_new { c.go_to_creation(); }
+    if b_del { c.delete_selected_char(); }
+    if b_prev { c.selection_page = ((page + pages - 1) % pages) as u32; }
+    if b_next { c.selection_page = ((page + 1) % pages) as u32; }
+    if b_back { c.go_to_title(); }
+    if b_enter { c.confirm_selection(); }
+
+    d.textc(vw / 2, 560, "click a card to select · ENTER to enter the world · NEW to create · DELETE to remove", 1, rgba(120, 120, 150, 255));
+}
+
+// ---------------------------------------------------------------------------
+// Creation-screen sliders (level + the seven stats)
+// ---------------------------------------------------------------------------
+const SLIDER_X: i32 = 90;
+const SLIDER_W: i32 = 560;
+const SLIDER_KNOB_W: i32 = 14;
+
+/// Track rect (x, y, w, h) for a creation slider: slot 0 = level,
+/// slots 2..=8 = the seven stats (STR..LCK).
+fn slider_rect(slot: u8) -> (i32, i32, i32, i32) {
+    if slot == 0 {
+        (SLIDER_X, 206, SLIDER_W, 16)
+    } else {
+        let row = slot as i32 - 2;
+        (SLIDER_X, 272 + row * 30 + 4, SLIDER_W, 16)
+    }
+}
+
+fn draw_slider(d: &mut DrawList, value: u16, slot: u8, dragging: bool) {
+    let (tx, ty, tw, th) = slider_rect(slot);
+    // track
+    d.rect(tx, ty, tw, th, rgba(24, 26, 40, 255));
+    d.recto(tx, ty, tw, th, 1, rgba(90, 95, 130, 255));
+    // fill from the left edge up to the knob centre
+    let frac = value.saturating_sub(1) as f32 / 98.0;
+    let knob_x = tx + (frac * (tw - SLIDER_KNOB_W) as f32) as i32;
+    let fill_w = knob_x + SLIDER_KNOB_W / 2 - tx;
+    if fill_w > 0 {
+        d.rect(tx, ty, fill_w, th, rgba(50, 54, 90, 255));
+    }
+    // knob (24 px tall, centred on the track)
+    let ky = ty + th / 2 - 12;
+    d.rect(knob_x, ky, SLIDER_KNOB_W, 24, if dragging { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+    d.recto(knob_x, ky, SLIDER_KNOB_W, 24, 1, rgba(150, 160, 255, 255));
+}
+
+// ---------------------------------------------------------------------------
+// Character creation screen (canvas version of the web creation form)
+// ---------------------------------------------------------------------------
+fn creation_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // ---- input ----
+    // name entry is handled by handle_input (chars -> creation_name_input)
+    if inp.edge(13) {
+        c.confirm_creation();
+    }
+    let mut arr = [c.creation_stats.0, c.creation_stats.1, c.creation_stats.2, c.creation_stats.3, c.creation_stats.4, c.creation_stats.5, c.creation_stats.6, c.creation_stats.7, c.creation_stats.8];
+    // Sliders: level (slot 0) + the seven stats (slots 2..8). Drag state lives
+    // on the client so a drag survives the frames where the cursor leaves the
+    // track; LMB held updates the value, release ends the drag.
+    if let Some(slot) = c.slider_drag {
+        if inp.lmb {
+            let (tx, _, tw, _) = slider_rect(slot);
+            let frac = ((inp.mouse_x - tx) as f32 / (tw - SLIDER_KNOB_W) as f32).clamp(0.0, 1.0);
+            arr[slot as usize] = (1 + (frac * 98.0).round() as u32) as u16;
+        } else {
+            c.slider_drag = None;
+        }
+    }
+    if inp.lmb_edge {
+        let (mx, my) = (inp.mouse_x, inp.mouse_y);
+        // class chips (5)
+        for i in 0..5 {
+            let x = 90 + i * 160;
+            if mx >= x && mx < x + 150 && my >= 92 && my < 122 {
+                c.creation_cls = i as u32;
+                c.creation_cls_ui = i as u32;
+            }
+        }
+        // race chips (5)
+        for i in 0..5 {
+            let x = 90 + i * 160;
+            if mx >= x && mx < x + 150 && my >= 146 && my < 176 {
+                c.creation_race = i as u32;
+            }
+        }
+        // GM [No] / [Yes]
+        if mx >= 90 && mx < 160 && my >= 236 && my < 264 {
+            arr[1] = 0;
+        } else if mx >= 170 && mx < 240 && my >= 236 && my < 264 {
+            arr[1] = 1;
+        }
+        // slider tracks: a press starts a drag and jumps the value to the
+        // pressed position (slot 0 = level, 2..8 = the seven stats)
+        for slot in [0u8, 2, 3, 4, 5, 6, 7, 8] {
+            let (tx, ty, tw, th) = slider_rect(slot);
+            if mx >= tx && mx < tx + tw && my >= ty - 4 && my < ty + th + 4 {
+                c.slider_drag = Some(slot);
+                let frac = ((mx - tx) as f32 / (tw - SLIDER_KNOB_W) as f32).clamp(0.0, 1.0);
+                arr[slot as usize] = (1 + (frac * 98.0).round() as u32) as u16;
+                break;
+            }
+        }
+    }
+    c.creation_stats = (arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7], arr[8]);
+
+    // ---- background ----
+    d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
+    d.glow(vw / 2, vh / 3, 260.0, rgba(90, 70, 160, 255), 0.35);
+    d.text(30, 14, "CREATE CHARACTER", 1, rgba(225, 220, 255, 255));
+
+    // name
+    d.text(30, 52, "name", 1, rgba(200, 200, 220, 255));
+    d.rect(90, 50, 300, 22, rgba(24, 26, 40, 255));
+    d.recto(90, 50, 300, 22, 1, rgba(90, 95, 130, 255));
+    d.text(96, 54, &c.creation_name_input, 1, rgba(235, 235, 250, 255));
+
+    // class chips (5)
+    d.text(30, 96, "class", 1, rgba(200, 200, 220, 255));
+    for i in 0..5 {
+        let x = 90 + i * 160;
+        let sel = c.creation_cls == i as u32;
+        d.rect(x, 92, 150, 30, if sel { rgba(50, 54, 90, 255) } else { rgba(24, 26, 40, 255) });
+        d.recto(x, 92, 150, 30, 1, if sel { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+        d.textc(x + 75, 98, CLS_NAMES5[i as usize], 1, cls_color(i as u32));
+    }
+
+    // race chips (5)
+    d.text(30, 150, "race", 1, rgba(200, 200, 220, 255));
+    for i in 0..5 {
+        let x = 90 + i * 160;
+        let sel = c.creation_race == i as u32;
+        d.rect(x, 146, 150, 30, if sel { rgba(50, 54, 90, 255) } else { rgba(24, 26, 40, 255) });
+        d.recto(x, 146, 150, 30, 1, if sel { rgba(150, 160, 255, 255) } else { rgba(90, 95, 130, 255) });
+        d.textc(x + 75, 152, RACE_NAMES5[i as usize], 1, rgba(200, 200, 220, 255));
+    }
+
+    // level slider (drag the knob; the value shows at the right)
+    d.text(30, 204, "level", 1, rgba(200, 200, 220, 255));
+    draw_slider(d, arr[0], 0, c.slider_drag == Some(0));
+    d.text(660, 204, &format!("{}", arr[0]), 1, rgba(235, 235, 250, 255));
+
+    // GM [No] / [Yes]
+    d.text(30, 240, "gm", 1, rgba(200, 200, 220, 255));
+    let no_sel = if arr[1] == 0 { rgba(50, 54, 90, 255) } else { rgba(24, 26, 40, 255) };
+    let yes_sel = if arr[1] != 0 { rgba(50, 54, 90, 255) } else { rgba(24, 26, 40, 255) };
+    d.rect(90, 236, 70, 28, no_sel);
+    d.recto(90, 236, 70, 28, 1, rgba(90, 95, 130, 255));
+    d.textc(125, 240, "No", 1, rgba(235, 235, 250, 255));
+    d.rect(170, 236, 70, 28, yes_sel);
+    d.recto(170, 236, 70, 28, 1, rgba(90, 95, 130, 255));
+    d.textc(205, 240, "Yes", 1, rgba(235, 235, 250, 255));
+
+    // stats rows: STR / DEX / CON / INT / AGI / VIT / LCK (slots 2..8)
+    let stat_names = ["STR", "DEX", "CON", "INT", "AGI", "VIT", "LCK"];
+    for row in 0..7usize {
+        let y = 272 + row as i32 * 30;
+        d.text(30, y + 4, stat_names[row], 1, rgba(200, 200, 220, 255));
+        let slot = (row + 2) as u8;
+        draw_slider(d, arr[row + 2], slot, c.slider_drag == Some(slot));
+        d.text(660, y + 4, &format!("{}", arr[row + 2]), 1, rgba(235, 235, 250, 255));
+    }
+
+    // CANCEL / CREATE
+    let b_cancel = btn(c, inp, 30, 530, 140, 34, "CANCEL", d);
+    let b_create = btn(c, inp, 180, 530, 140, 34, "CREATE", d);
+    if b_cancel { c.cancel_creation(); }
+    if b_create { c.confirm_creation(); }
+
+    d.textc(vw / 2, 580, "ENTER to create · CANCEL to go back · type a name, pick class/race, drag the sliders for level/stats", 1, rgba(120, 120, 150, 255));
+}
+
+fn kick_screen(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // ENTER or click returns to the selection screen (the hub)
+    if inp.edge(13) || inp.lmb_edge {
+        c.kicked.clear();
+        c.connected = false;
+        c.go_to_selection();
+        return;
+    }
+    d.rect(0, 0, vw, vh, rgba(20, 8, 10, 255));
+    d.recto(vw / 2 - 160, vh / 2 - 40, 320, 80, 2, rgba(200, 60, 60, 255));
+    d.textc(vw / 2, vh / 2 - 24, "DISCONNECTED", 2, rgba(255, 90, 90, 255));
+    let msg = if c.kicked.len() > 56 {
+        let s: String = c.kicked.chars().take(56).collect();
+        s
+    } else {
+        c.kicked.clone()
+    };
+    d.textc(vw / 2, vh / 2 + 6, &msg, 1, rgba(230, 200, 200, 255));
+    let hint = c.kicked.contains("rejoined");
+    if hint {
+        d.textc(vw / 2, vh / 2 + 46, "that name is in another session — join with a different name to play both at once", 1, rgba(180, 150, 150, 255));
+        d.textc(vw / 2, vh / 2 + 64, "ENTER / click to return to character selection", 1, rgba(150, 120, 120, 255));
+    } else {
+        d.textc(vw / 2, vh / 2 + 46, "ENTER / click to return to character selection", 1, rgba(150, 120, 120, 255));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let shx = (c.t * 47.0).sin() * c.fx.shake;
+    let shy = (c.t * 53.0).cos() * c.fx.shake;
+    let ox = (c.cam_x - vw as f32 / 2.0) as i32 + shx as i32;
+    let oy = (c.cam_y - vh as f32 / 2.0) as i32 + shy as i32;
+    let px = |x: f32| (x * TILE as f32 - c.cam_x + vw as f32 / 2.0) as i32;
+    let py = |y: f32| (y * TILE as f32 - c.cam_y + vh as f32 / 2.0) as i32;
+
+    d.rect(0, 0, vw, vh, rgba(16, 18, 26, 255));
+    if c.map_w == 0 {
+        d.textc(vw / 2, vh / 2, "loading zone ...", 1, rgba(200, 200, 220, 255));
+        draw_fx(c, vw, vh, d, px, py);
+        return;
+    }
+
+    // tiles
+    let x0 = (ox / TILE).max(0);
+    let x1 = ((ox as f32 + vw as f32) / TILE as f32).min(c.map_w as f32 - 1.0) as i32;
+    let y0 = (oy / TILE).max(0);
+    let y1 = ((oy as f32 + vh as f32) / TILE as f32).min(c.map_h as f32 - 1.0) as i32;
+    for ty in y0..=y1.max(y0) {
+        for tx in x0..=x1.max(x0) {
+            let i = (ty * c.map_w + tx) as usize;
+            if i >= c.biome.len() {
+                continue;
+            }
+            let sx = tx * TILE - ox;
+            let sy = ty * TILE - oy;
+            d.rect(sx, sy, TILE, TILE, biome_color(c.biome[i]));
+            if c.solid[i] == 1 {
+                d.rect(sx, sy, TILE, TILE, rgba(0, 0, 0, 110));
+            }
+            let dec = c.deco[i];
+            if dec != D_NONE {
+                let dc = deco_color(dec);
+                match dec {
+                    D_FLOWER => d.circle(sx + 8, sy + 8, 2.0, dc),
+                    D_CAMPFIRE => {
+                        d.circle(sx + 8, sy + 8, 3.0, dc);
+                        d.glow(sx + 8, sy + 8, 26.0, rgba(255, 150, 50, 255), 0.22);
+                    }
+                    D_SAVECRYSTAL => {
+                        d.recto(sx + 4, sy + 4, 8, 8, 1, dc);
+                        let pulse = 0.20 + 0.10 * c.t.sin();
+                        d.glow(sx + 8, sy + 8, 30.0, rgba(90, 220, 230, 255), pulse);
+                    }
+                    D_TREE1 | D_TREE2 => {
+                        d.circle(sx + 8, sy + 6, 5.0, dc);
+                        d.circle(sx + 6, sy + 9, 4.0, mix(dc, rgba(255, 255, 255, 255), 0.12));
+                    }
+                    D_ROCK => d.circle(sx + 8, sy + 9, 4.5, dc),
+                    D_ROOF_A | D_ROOF_B | D_ROOF_C => d.rect(sx, sy, TILE, 6, dc),
+                    D_WALL_A | D_CASTLE_WALL => d.rect(sx, sy, TILE, TILE, mix(dc, rgba(0, 0, 0, 255), 0.25)),
+                    D_CASTLE_TOWER => {
+                        d.rect(sx, sy, TILE, TILE, dc);
+                        d.circle(sx + 8, sy + 8, 5.5, mix(dc, rgba(255, 255, 255, 255), 0.10));
+                    }
+                    D_FENCE => {
+                        d.rect(sx, sy + 6, TILE, 2, dc);
+                        d.rect(sx + 3, sy + 4, 2, 8, dc);
+                        d.rect(sx + 11, sy + 4, 2, 8, dc);
+                    }
+                    D_PILLAR => d.circle(sx + 8, sy + 8, 5.0, dc),
+                    _ => d.circle(sx + 8, sy + 9, 3.5, dc),
+                }
+            }
+        }
+    }
+
+    // portals
+    for (zx, zy, tgt) in &c.portals {
+        let sx = zx * TILE - ox + TILE / 2;
+        let sy = zy * TILE - oy + TILE / 2;
+        let spin = (c.t * 1.5) % 6.283;
+        d.ring(sx, sy, 7.0, 2, rgba(150, 120, 255, 255));
+        d.glow(sx, sy, 16.0, rgba(140, 110, 255, 255), 0.28 + 0.10 * spin.sin());
+        d.textc(sx, sy + 10, &format!("z{tgt}"), 1, rgba(200, 180, 255, 255));
+    }
+
+    // gathering nodes
+    for n in &c.nodes {
+        let sx = n.x * TILE - ox + TILE / 2;
+        let sy = n.y * TILE - oy + TILE / 2;
+        let c0 = node_color(n.ty);
+        d.recto(sx - 5, sy - 5, 10, 10, 1, c0);
+        d.circle(sx, sy, 3.0, c0);
+        if n.uses == 0 {
+            d.textc(sx, sy - 12, "empty", 1, rgba(180, 180, 180, 255));
+        }
+    }
+
+    // buildings
+    for b in &c.buildings {
+        let sx = b.x * TILE - ox + TILE / 2;
+        let sy = b.y * TILE - oy + TILE / 2;
+        match b.kind {
+            0 => {
+                d.circle(sx, sy, 4.0, rgba(120, 90, 50, 255));
+                d.circle(sx, sy, 2.5, rgba(255, 170, 60, 255));
+                d.glow(sx, sy, 30.0, rgba(255, 150, 50, 255), 0.20 + 0.06 * c.t.sin());
+            }
+            1 => {
+                d.circle(sx, sy, 2.5, rgba(255, 190, 80, 255));
+                d.glow(sx, sy, 22.0, rgba(255, 170, 60, 255), 0.18);
+            }
+            2 => d.rect(sx - 7, sy - 3, 14, 6, rgba(150, 110, 60, 255)),
+            3 => {
+                d.line(sx, sy - 8, sx, sy + 8, 1, rgba(180, 180, 190, 255));
+                d.rect(sx, sy - 8, 8, 5, rgba(200, 60, 60, 255));
+            }
+            4 => {
+                d.rect(sx - 6, sy - 5, 12, 10, rgba(140, 100, 55, 255));
+                d.recto(sx - 6, sy - 5, 12, 10, 1, rgba(210, 170, 90, 255));
+            }
+            5 => {
+                d.rect(sx - 7, sy - 4, 14, 9, rgba(150, 120, 70, 255));
+                d.rect(sx - 7, sy - 7, 14, 4, rgba(190, 70, 60, 255));
+            }
+            _ => d.circle(sx, sy, 4.0, rgba(150, 150, 150, 255)),
+        }
+    }
+
+    // ground items (rarity glow)
+    for g in &c.ground {
+        if g.zone != c.zone {
+            continue;
+        }
+        let sx = px(g.x);
+        let sy = py(g.y);
+        let rc = *rarity_color(&g.item.rarity);
+        d.glow(sx, sy, 8.0 + g.item.rarity as f32 * 2.0, rc, 0.30);
+        d.circle(sx, sy, 3.0, rc);
+        d.circle(sx, sy - 1, 1.0, mix(rc, rgba(255, 255, 255, 255), 0.5));
+    }
+
+    // monsters
+    for m in &c.monsters {
+        if m.zone != c.zone {
+            continue;
+        }
+        let sx = px(m.x);
+        let sy = py(m.y);
+        let r = 4.0 + m.size * 3.5;
+        let base = if m.boss { rgba(160, 40, 50, 255) } else { rgba(130, 70, 60, 255) };
+        if m.boss {
+            let pulse = 0.30 + 0.15 * c.t.sin();
+            d.glow(sx, sy, r * 2.4, rgba(255, 50, 40, 255), pulse);
+            d.ring(sx, sy, r + 3.0, 1, rgba(255, 90, 60, 255));
+        }
+        if m.enraged {
+            d.ring(sx, sy, r + 1.5, 1, rgba(255, 160, 60, 255));
+        }
+        d.circle(sx, sy, r, base);
+        d.circle(sx, (sy as f32 - r * 0.25) as i32, r * 0.55, mix(base, rgba(255, 255, 255, 255), 0.25));
+        // eyes
+        d.circle(sx - 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
+        d.circle(sx + 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
+        // hp bar
+        let frac = (m.hp / m.maxhp).clamp(0.0, 1.0);
+        d.rect(sx - 8, sy - r as i32 - 8, 16, 3, rgba(30, 10, 10, 255));
+        d.rect(sx - 8, sy - r as i32 - 8, (16.0 * frac) as i32, 3, rgba(210, 50, 50, 255));
+        let name = m.boss
+            .then(|| monster(&m.key).map(|md| md.name.to_string()).unwrap_or(m.key.clone()))
+            .unwrap_or_default();
+        if m.boss && !name.is_empty() {
+            d.textc(sx, sy + r as i32 + 6, &name, 1, rgba(255, 120, 100, 255));
+        }
+    }
+
+    // npcs
+    for n in &c.npcs {
+        let sx = px(n.x);
+        let sy = py(n.y);
+        d.rect(sx - 5, sy - 6, 10, 12, rgba(215, 215, 225, 255));
+        d.circle(sx, sy - 8, 4.0, rgba(235, 220, 200, 255));
+        d.textc(sx, sy - 18, &n.name, 1, rgba(240, 240, 250, 255));
+        d.textc(sx, sy + 10, &n.role, 1, rgba(170, 190, 230, 255));
+    }
+
+    // projectiles
+    for (wx, wy, is_mon) in &c.projs {
+        d.circle(px(*wx), py(*wy), 2.5, if *is_mon { rgba(255, 90, 90, 255) } else { rgba(255, 220, 90, 255) });
+    }
+
+    // players
+    for p in &c.players {
+        if p.zone != c.zone {
+            continue;
+        }
+        let sx = px(p.x);
+        let sy = py(p.y);
+        // KO-style enchant glow under + around
+        let ench = p_eq_enchant(c, p.id);
+        if ench > 0 {
+            let gc = ench_color(ench);
+            let pulse = 0.30 + 0.14 * (c.t * 2.5 + p.x).sin();
+            d.glow(sx, sy + 4, 9.0 + ench as f32 * 1.6, gc, pulse);
+            if ench >= 7 {
+                d.glow(sx, sy + 4, 14.0 + ench as f32 * 1.8, gc, pulse * 0.5);
+            }
+            d.ring(sx, sy, 8.0, 1, mix(gc, rgba(255, 255, 255, 255), 0.4));
+        }
+        if p.id == c.me {
+            d.ring(sx, sy + 4, 9.0, 1, rgba(240, 240, 255, 200));
+        }
+        // body
+        let cc = cls_color(p.cls);
+        d.rect(sx - 4, sy - 6, 8, 11, cc);
+        d.circle(sx, sy - 9, 4.5, rgba(232, 200, 170, 255));
+        // weapon tick toward facing
+        let fx2 = sx + (p.facing.cos() * 8.0) as i32;
+        let fy2 = sy - 3 + (p.facing.sin() * 8.0) as i32;
+        d.line(sx, sy - 3, fx2, fy2, 1, rgba(220, 220, 230, 255));
+        // name + bars
+        let mut nm = format!("{} {}", p.level, p.name);
+        if p.bot {
+            nm.push_str(" (bot)");
+        }
+        if p.gm {
+            nm.push_str(" *");
+        }
+        let nc = if p.id == c.me {
+            rgba(170, 225, 255, 255)
+        } else if p.bot {
+            rgba(160, 160, 180, 255)
+        } else {
+            rgba(235, 235, 245, 255)
+        };
+        d.textc(sx, sy - 22, &nm, 1, nc);
+        let frac = (p.hp / p.maxhp).clamp(0.0, 1.0);
+        d.rect(sx - 9, sy - 16, 18, 3, rgba(20, 20, 26, 255));
+        d.rect(sx - 9, sy - 16, (18.0 * frac) as i32, 3, rgba(90, 200, 90, 255));
+        if p.dead {
+            d.textc(sx, sy, "x_x", 1, rgba(255, 255, 255, 200));
+        }
+    }
+
+    // crosshair / pick hint
+    if c.panel == 0 {
+        let tid = c.pick_target(inp.mouse_x, inp.mouse_y, vw, vh);
+        if tid != 0 {
+            if let Some(m) = c.monsters.iter().find(|m| m.id == tid) {
+                let sx = px(m.x);
+                let sy = py(m.y);
+                d.ring(sx, sy, 9.0, 1, rgba(255, 255, 255, 160));
+            }
+        }
+    }
+
+    draw_fx(c, vw, vh, d, px, py);
+
+    // flash overlay
+    if c.fx.flash > 0.0 {
+        let a = (c.fx.flash * 90.0).min(90.0) as u8;
+        d.rect(0, 0, vw, vh, rgba((c.fx.flash_c >> 16 & 0xff) as u8, (c.fx.flash_c >> 8 & 0xff) as u8, (c.fx.flash_c & 0xff) as u8, a));
+    }
+}
+
+/// max enchant level among a player's equipped items (KO glow driver)
+fn p_eq_enchant(c: &Client, id: u32) -> u32 {
+    if id == c.me {
+        return c.eq.iter().map(|e| e.as_ref().map(|i| i.enchant).unwrap_or(0)).max().unwrap_or(0);
+    }
+    // remote players: server sends the max equipped enchant in ENT_UPD
+    c.players.iter().find(|p| p.id == id).map(|p| p.max_ench).unwrap_or(0)
+}
+fn ench_color(e: u32) -> u32 {
+    match e {
+        1..=3 => rgba(110, 170, 255, 255),
+        4..=6 => rgba(110, 240, 150, 255),
+        7..=10 => rgba(255, 210, 80, 255),
+        11..=15 => rgba(190, 110, 255, 255),
+        _ => rgba(255, 110, 240, 255),
+    }
+}
+
+fn draw_fx(c: &Client, vw: i32, vh: i32, d: &mut DrawList, px: impl Fn(f32) -> i32, py: impl Fn(f32) -> i32) {
+    for p in &c.fx.parts {
+        let k = 1.0 - p.t / p.maxt;
+        let col = p.c & 0x00FF_FFFF | ((k * 255.0).min(255.0) as u32) << 24;
+        d.circle(px(p.x), py(p.y), (p.size * k).max(0.5), col);
+    }
+    for t in &c.fx.texts {
+        let a = if t.t > 1.0 { ((1.4 - t.t) * 255.0) as u32 } else { 255 };
+        let col = t.c & 0x00FF_FFFF | a << 24;
+        d.textc(px(t.x), py(t.y), &t.s, if t.big { 2 } else { 1 }, col);
+    }
+    if c.fx.parts.is_empty() && c.fx.texts.is_empty() {
+        let _ = (vw, vh);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HUD
+// ---------------------------------------------------------------------------
+fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let me = c.my().cloned();
+    // bottom-left bars
+    let bx = 10;
+    let by = vh - 74;
+    d.rect(bx - 4, by - 6, 240, 72, rgba(12, 14, 24, 160));
+    if let Some(p) = &me {
+        d.text(bx, by - 2, &format!("{}  {}  Lv {}", p.name, CLS_NAMES[(p.cls % 3) as usize], p.level), 1, rgba(235, 235, 250, 255));
+        // hp
+        d.rect(bx, by + 12, 224, 10, rgba(40, 14, 14, 255));
+        let hpw = ((p.hp / p.maxhp).clamp(0.0, 1.0) * 224.0) as i32;
+        d.rect(bx, by + 12, hpw, 10, mix(rgba(200, 50, 40, 255), rgba(90, 190, 70, 255), (p.hp / p.maxhp).clamp(0.25, 1.0)));
+        d.textc(bx + 112, by + 14, &format!("{}/{:}", p.hp as u32, p.maxhp as u32), 1, rgba(250, 250, 255, 255));
+        // mp
+        d.rect(bx, by + 26, 224, 6, rgba(14, 20, 46, 255));
+        d.rect(bx, by + 26, ((p.mp / p.maxmp).clamp(0.0, 1.0) * 224.0) as i32, 6, rgba(80, 120, 230, 255));
+        // xp
+        let need = xp_to_next(c.level).max(1);
+        d.rect(bx, by + 36, 224, 4, rgba(30, 26, 12, 255));
+        d.rect(bx, by + 36, ((c.xp as f32 / need as f32).clamp(0.0, 1.0) * 224.0) as i32, 4, rgba(230, 190, 60, 255));
+        d.text(bx, by + 46, &format!("{}g", c.gold), 1, rgba(255, 215, 80, 255));
+        d.text(bx + 150, by + 46, &format!("tier {}", c.tier), 1, rgba(170, 190, 230, 255));
+    }
+
+    // ability bar
+    let ab = abilities(c.cls);
+    let ax = vw / 2 - 3 * 40 / 2;
+    for i in 0..3 {
+        let x = ax + i * 40;
+        let y = vh - 34;
+        d.rect(x, y, 36, 28, rgba(20, 22, 36, 200));
+        d.recto(x, y, 36, 28, 1, rgba(110, 115, 160, 255));
+        d.textc(x + 18, y + 4, &ab[i as usize].name, 1, rgba(225, 225, 245, 255));
+        d.textc(x + 18, y + 17, &format!("[{}]", i + 1), 1, rgba(150, 150, 180, 255));
+    }
+
+    // minimap (top-left)
+    let mw = 148;
+    let mh = 104;
+    let mx = 10;
+    let my = 10;
+    d.rect(mx - 2, my - 2, mw + 4, mh + 4, rgba(8, 10, 18, 200));
+    d.recto(mx - 2, my - 2, mw + 4, mh + 4, 1, rgba(90, 95, 130, 255));
+    if c.map_w > 0 {
+        let stepx = (c.map_w as f32 / mw as f32).max(1.0);
+        let stepy = (c.map_h as f32 / mh as f32).max(1.0);
+        let mut yy = 0i32;
+        while yy < c.map_h {
+            let mut xx = 0i32;
+            while xx < c.map_w {
+                let i = (yy * c.map_w + xx) as usize;
+                if i < c.biome.len() {
+                    let sx = mx + (xx as f32 / stepx) as i32;
+                    let sy = my + (yy as f32 / stepy) as i32;
+                    d.rect(sx, sy, 2, 2, mix(biome_color(c.biome[i]), rgba(0, 0, 0, 255), 0.45));
+                }
+                xx += stepx as i32;
+            }
+            yy += stepy as i32;
+        }
+        // dots
+        for pl in &c.players {
+            if pl.zone != c.zone || pl.id == c.me {
+                continue;
+            }
+            let sx = mx + (pl.x as f32 * mw as f32 / c.map_w as f32) as i32;
+            let sy = my + (pl.y as f32 * mh as f32 / c.map_h as f32) as i32;
+            d.circle(sx, sy, 1.5, rgba(255, 220, 90, 255));
+        }
+        for m in &c.monsters {
+            if m.zone != c.zone {
+                continue;
+            }
+            let sx = mx + (m.x as f32 * mw as f32 / c.map_w as f32) as i32;
+            let sy = my + (m.y as f32 * mh as f32 / c.map_h as f32) as i32;
+            d.circle(sx, sy, if m.boss { 2.5 } else { 1.5 }, rgba(255, 70, 60, 255));
+        }
+        if let Some(p) = &me {
+            let sx = mx + (p.x as f32 * mw as f32 / c.map_w as f32) as i32;
+            let sy = my + (p.y as f32 * mh as f32 / c.map_h as f32) as i32;
+            d.circle(sx, sy, 2.0, rgba(255, 255, 255, 255));
+        }
+    }
+    d.text(mx, my + mh + 4, &format!("zone {}", c.zone), 1, rgba(150, 150, 180, 255));
+
+    // quest tracker (top-right)
+    let mut qy = 12;
+    for q in c.quests.iter().filter(|q| q.status == 1 || q.status == 2) {
+        if qy > 90 {
+            break;
+        }
+        let qd = QUESTS.iter().find(|qd| qd.key == q.key);
+        if let Some(qd) = qd {
+            let col = if q.status == 2 { rgba(120, 255, 180, 255) } else { rgba(200, 215, 245, 255) };
+            let s = format!("{} {}/{}", qd.name, q.count, qd.count);
+            d.text(vw - 10 - 160, qy, &s, 1, col);
+        }
+        qy += 10;
+    }
+
+    // chat (bottom-left, above bars)
+    let cy0 = vh - 74 - c.chat_lines.len() as i32 * 11;
+    for (i, (col, s)) in c.chat_lines.iter().enumerate().skip(c.chat_lines.len().saturating_sub(9)) {
+        let a = (140 + 115 * (i as u32 + 1) / c.chat_lines.len().max(1) as u32).min(255);
+        let c2 = (col & 0x00FF_FFFF) | a << 24;
+        d.text(12, cy0 + i as i32 * 11, s, 1, c2);
+    }
+
+    // boss bar (top center)
+    if let Some(b) = c.monsters.iter().find(|m| m.zone == c.zone && m.boss) {
+        let nm = monster(&b.key).map(|md| md.name.to_string()).unwrap_or(b.key.clone());
+        let bw = 360;
+        d.rect(vw / 2 - bw / 2, 8, bw, 16, rgba(14, 6, 8, 220));
+        d.recto(vw / 2 - bw / 2, 8, bw, 16, 1, rgba(200, 60, 60, 255));
+        d.rect(vw / 2 - bw / 2 + 1, 9, ((bw - 2) as f32 * (b.hp / b.maxhp).clamp(0.0, 1.0)) as i32, 14, rgba(170, 30, 40, 255));
+        d.textc(vw / 2, 11, &format!("{}  {}/{:}", nm, b.hp as u32, b.maxhp as u32), 1, rgba(255, 235, 230, 255));
+    }
+
+    // ping + fps-ish (top-right under quests)
+    d.text(vw - 60, 4, &format!("{:.0}ms", c.ping_ms), 1, rgba(120, 120, 150, 255));
+
+    // death overlay
+    if let Some(p) = &me {
+        if p.dead {
+            d.rect(0, 0, vw, vh, rgba(0, 0, 0, 140));
+            d.textc(vw / 2, vh / 2 - 10, "YOU HAVE FALLEN", 3, rgba(255, 80, 80, 255));
+            d.textc(vw / 2, vh / 2 + 18, "respawning at the save point ...", 1, rgba(220, 200, 200, 255));
+        }
+    }
+}
+
+// ============================================================================
+// PANELS (inventory / quests / craft / shop / AH / GM / editor / build)
+// ============================================================================
+fn panel(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    match c.panel {
+        1 => panel_inv(c, inp, vw, vh, d),
+        2 => panel_quest(c, inp, vw, vh, d),
+        3 => panel_craft(c, inp, vw, vh, d),
+        5 => panel_gm(c, inp, vw, vh, d),
+        6 => panel_shop(c, inp, vw, vh, d),
+        7 => panel_ah(c, inp, vw, vh, d),
+        8 => panel_editor(c, inp, vw, vh, d),
+        9 => panel_build(c, inp, vw, vh, d),
+        4 => panel_chat(c, inp, vw, vh, d),
+        _ => {}
+    }
+}
+
+/// button helper: returns true when clicked this frame (lmb edge inside rect)
+fn btn(c: &mut Client, inp: &Inp, x: i32, y: i32, w: i32, h: i32, label: &str, d: &mut DrawList) -> bool {
+    let hot = inp.mouse_x >= x && inp.mouse_x < x + w && inp.mouse_y >= y && inp.mouse_y < y + h;
+    let col = if hot { rgba(64, 68, 110, 255) } else { rgba(30, 32, 52, 255) };
+    d.rect(x, y, w, h, col);
+    d.recto(x, y, w, h, 1, if hot { rgba(160, 170, 255, 255) } else { rgba(95, 100, 145, 255) });
+    d.textc(x + w / 2, y + h / 2 - 3, label, 1, rgba(230, 232, 250, 255));
+    let _ = c;
+    hot && inp.lmb_edge
+}
+
+fn panel_bg(d: &mut DrawList, x: i32, y: i32, w: i32, h: i32, title: &str) {
+    d.rect(x, y, w, h, rgba(14, 16, 28, 235));
+    d.recto(x, y, w, h, 1, rgba(100, 106, 155, 255));
+    d.text(x + 10, y + 8, title, 1, rgba(230, 232, 250, 255));
+}
+
+// ---- inventory (panel 1) ----------------------------------------------------
+fn panel_inv(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 340;
+    let h = 300;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("inventory   [{}]g   (I to close)", c.gold));
+
+    // equipment slots (KO glow frames)
+    let slot_names = ["weapon", "armor", "trinket"];
+    for s in 0..3 {
+        let sx = x + 12 + s * 64;
+        let sy = y + 30;
+        let it = c.eq[s as usize].as_ref();
+        let ench = it.map(|i| i.enchant).unwrap_or(0);
+        let glow = if ench > 0 { ench_color(ench) } else { rgba(0, 0, 0, 0) };
+        d.rect(sx, sy, 56, 56, rgba(22, 24, 40, 255));
+        if ench > 0 {
+            let pulse = 0.35 + 0.15 * c.t.sin();
+            d.glow(sx + 28, sy + 28, 24.0 + ench as f32, glow, pulse);
+            d.recto(sx, sy, 56, 56, 2, mix(glow, rgba(255, 255, 255, 255), 0.35));
+        } else {
+            d.recto(sx, sy, 56, 56, 1, rgba(95, 100, 145, 255));
+        }
+        d.textc(sx + 28, sy - 8, slot_names[s as usize], 1, rgba(150, 150, 180, 255));
+        if let Some(it) = it {
+            let rc = *rarity_color(&it.rarity);
+            d.textc(sx + 28, sy + 18, &it.name.chars().take(9).collect::<String>(), 1, rc);
+            if ench > 0 {
+                d.textc(sx + 28, sy + 32, &format!("+{}", ench), 1, ench_color(ench));
+            }
+            stat_line(d, sx + 28, sy + 45, it);
+        }
+    }
+
+    // inventory grid 8 x 5
+    let gx = x + 14;
+    let gy = y + 108;
+    for i in 0..40 {
+        let colx = i % 8;
+        let row = i / 8;
+        let sx = gx + colx * 40;
+        let sy = gy + row * 32;
+        let has = c.inv.get(i as usize).is_some();
+        d.rect(sx, sy, 36, 28, if c.sel == i { rgba(56, 60, 100, 255) } else { rgba(22, 24, 40, 255) });
+        d.recto(sx, sy, 36, 28, 1, rgba(80, 84, 125, 255));
+        if let Some(it) = c.inv.get(i as usize) {
+            let rc = *rarity_color(&it.rarity);
+            if it.enchant > 0 {
+                d.recto(sx, sy, 36, 28, 1, mix(rc, ench_color(it.enchant), 0.5));
+            }
+            let nm: String = it.name.chars().take(8).collect();
+            d.textc(sx + 18, sy + 4, &nm, 1, rc);
+            if it.count > 1 {
+                d.textc(sx + 18, sy + 16, &format!("x{}", it.count), 1, rgba(170, 175, 200, 255));
+            } else if it.enchant > 0 {
+                d.textc(sx + 18, sy + 16, &format!("+{}", it.enchant), 1, ench_color(it.enchant));
+            }
+        }
+        // click: select, or equip if already selected
+        if hot_at(inp, sx, sy, 36, 28) && inp.lmb_edge {
+            if has {
+                if c.sel == i {
+                    c.send_equip(i as u8);
+                } else {
+                    c.sel = i as i32;
+                }
+            } else {
+                c.sel = -1;
+            }
+        }
+    }
+
+    // actions on selected
+    let ay = y + h - 40;
+    let sel = c.inv.get(c.sel as usize).cloned();
+    if let Some(it) = sel {
+        d.text(x + 12, ay - 14, &format!("{}  [{}]", it.name, slot_label(&it)), 1, *rarity_color(&it.rarity));
+        if btn(c, inp, x + 12, ay, 76, 24, "EQUIP", d) {
+            c.send_equip(c.sel as u8);
+        }
+        if btn(c, inp, x + 96, ay, 76, 24, "USE", d) {
+            c.send_item_use(c.sel as u8);
+        }
+        if btn(c, inp, x + 180, ay, 76, 24, "SELL", d) {
+            c.send_shop_sell(c.sel as u8);
+        }
+    }
+}
+
+fn hot_at(inp: &Inp, x: i32, y: i32, w: i32, h: i32) -> bool {
+    inp.mouse_x >= x && inp.mouse_x < x + w && inp.mouse_y >= y && inp.mouse_y < y + h
+}
+fn slot_label(it: &CItem) -> &str {
+    match it.slot {
+        0 => "weapon",
+        1 => "armor",
+        2 => "trinket",
+        _ => "material",
+    }
+}
+fn stat_line(d: &mut DrawList, cx: i32, y: i32, it: &CItem) {
+    let mut parts: Vec<String> = Vec::new();
+    if it.atk > 0.0 {
+        parts.push(format!("atk{}", it.atk as u32));
+    }
+    if it.def > 0.0 {
+        parts.push(format!("def{}", it.def as u32));
+    }
+    if it.hp > 0.0 {
+        parts.push(format!("hp{}", it.hp as u32));
+    }
+    if it.mp > 0.0 {
+        parts.push(format!("mp{}", it.mp as u32));
+    }
+    if it.val > 0 {
+        parts.push(format!("{}g", it.val));
+    }
+    let joined = parts.join(" ");
+    let s = if parts.is_empty() { "-" } else { joined.as_str() };
+    d.textc(cx, y, s, 1, rgba(170, 175, 200, 255));
+}
+
+// ---- quests (panel 2) --------------------------------------------------------
+fn panel_quest(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 360;
+    let h = 260;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "quests  (Q to close)");
+    let mut yy = y + 32;
+    if c.quests.is_empty() {
+        d.text(x + 12, yy, "no quests yet — talk to quest givers (!) or check the quest board in town", 1, rgba(150, 150, 180, 255));
+        yy += 12;
+    }
+    let qs: Vec<super::client::CQuest> = c.quests.clone();
+    for q in qs.iter().take(8) {
+        let qd = QUESTS.iter().find(|qd| qd.key == q.key);
+        let (name, desc, target) = qd
+            .map(|qd| (qd.name.to_string(), qd.desc.to_string(), format!("{}/{}", q.count, qd.count)))
+            .unwrap_or_else(|| (q.key.clone(), "?".into(), q.count.to_string()));
+        let stcol = match q.status {
+            1 => rgba(200, 215, 245, 255),
+            2 => rgba(120, 255, 180, 255),
+            3 => rgba(140, 140, 160, 255),
+            _ => rgba(255, 200, 120, 255),
+        };
+        d.text(x + 12, yy, &name, 1, stcol);
+        d.text(x + 12, yy + 11, &desc, 1, rgba(150, 150, 175, 255));
+        d.text(x + 240, yy, &target, 1, stcol);
+        if q.status == 0 && btn(c, inp, x + w - 72, yy - 4, 58, 18, "ACCEPT", d) {
+            c.send_quest_accept(&q.key);
+        }
+        if q.status == 1 && btn(c, inp, x + w - 72, yy - 4, 58, 18, "DROP", d) {
+            c.send_quest_abandon(&q.key);
+        }
+        yy += 40;
+    }
+}
+
+// ---- craft (panel 3) ----------------------------------------------------------
+fn panel_craft(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 420;
+    let h = 320;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("crafting  [{}]g  (C to close)", c.gold));
+    let mut yy = y + 30;
+    for (i, r) in RECIPES.iter().enumerate().take(7) {
+        let ok = can_craft_ci(&c.inv, r, c.level);
+        let namec = if ok { rgba(225, 230, 255, 255) } else { rgba(120, 122, 145, 255) };
+        d.text(x + 12, yy, &format!("{} x{}", r.out, r.out_count), 1, namec);
+        let mat: String = r
+            .mat
+            .iter()
+            .map(|(k, n)| format!("{k}x{n}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        d.text(x + 12, yy + 11, &format!("needs: {}  (lv {}+)", mat, r.min_level), 1, rgba(150, 150, 175, 255));
+        if btn(c, inp, x + w - 72, yy - 3, 58, 18, "CRAFT", d) && ok {
+            c.send_craft(i as u32);
+        }
+        yy += 38;
+    }
+}
+
+/// can_craft over CItem (client-side mirror of lf_rpg::can_craft)
+fn can_craft_ci(inv: &[CItem], r: &Recipe, level: u32) -> bool {
+    if level < r.min_level {
+        return false;
+    }
+    r.mat.iter().all(|(k, n)| {
+        inv.iter().filter(|i| i.key == *k).map(|i| i.count).sum::<u32>() >= *n
+    })
+}
+
+// ---- shop (panel 6) -----------------------------------------------------------
+fn panel_shop(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 380;
+    let h = 330;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("merchant  [{}]g  (H to close)", c.gold));
+    let mut yy = y + 30;
+    for (i, (name, price)) in SHOP_STOCK.iter().enumerate().take(8) {
+        d.text(x + 12, yy, name, 1, rgba(225, 230, 255, 255));
+        d.text(x + 210, yy, &format!("{}g", price), 1, rgba(255, 215, 80, 255));
+        if btn(c, inp, x + w - 72, yy - 3, 58, 18, "BUY", d) {
+            c.send_shop_buy(i as u32);
+        }
+        yy += 30;
+    }
+    d.text(x + 12, y + h - 20, "sell: open [I], select an item, hit SELL", 1, rgba(130, 132, 155, 255));
+}
+
+// ---- auction house (panel 7) ----------------------------------------------------
+fn panel_ah(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 340;
+    let h = 160;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("auction house  [{}]g", c.gold));
+    d.text(x + 12, y + 36, "listings are world-shared and server-driven.", 1, rgba(170, 172, 195, 255));
+    d.text(x + 12, y + 52, "trader bots list gear here — watch the AH", 1, rgba(170, 172, 195, 255));
+    d.text(x + 12, y + 68, "announcements for sales arrive in chat.", 1, rgba(170, 172, 195, 255));
+    let _ = inp;
+}
+
+// ---- GM (panel 5) ---------------------------------------------------------------
+fn panel_gm(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 320;
+    let h = 210;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "GM tools  (G to close)");
+    let my = c.my().cloned();
+    d.text(x + 12, y + 28, &format!("you: {}  ({})", c.name, my.as_ref().map(|p| p.id).unwrap_or(0)), 1, rgba(200, 200, 230, 255));
+    if btn(c, inp, x + 12, y + 46, 140, 22, "spawn bot: ally", d) {
+        c.send_gm_spawn_bot(0, "", 0, 0, 1);
+    }
+    if btn(c, inp, x + 164, y + 46, 140, 22, "spawn bot: trader", d) {
+        c.send_gm_spawn_bot(1, "", 1, 0, 1);
+    }
+    if btn(c, inp, x + 12, y + 74, 140, 22, "teleport to mouse", d) {
+        if let (Some(_), Some(mp)) = (c.my(), c.my()) {
+            let _ = mp;
+            // tile under mouse
+            let wx = (inp.mouse_x + c.cam_x as i32 - vw / 2) / TILE;
+            let wy = (inp.mouse_y + c.cam_y as i32 - vh / 2) / TILE;
+            c.send_gm_teleport(wx, wy);
+        }
+    }
+    if btn(c, inp, x + 164, y + 74, 140, 22, "save character", d) {
+        c.send_save_req();
+    }
+    d.text(x + 12, y + h - 22, "bots mimic real players: grind, restock, trade.", 1, rgba(130, 132, 155, 255));
+}
+
+// ---- build (panel 9) ---------------------------------------------------------------
+fn panel_build(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 360;
+    let h = 240;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "building  (B to close) — click PLACE to build at mouse");
+    let mut yy = y + 30;
+    for (i, b) in BUILDS.iter().enumerate() {
+        let cost: String = b.cost.iter().map(|(k, n)| format!("{k}x{n}")).collect::<Vec<_>>().join(" ");
+        d.text(x + 12, yy, b.name, 1, rgba(225, 230, 255, 255));
+        d.text(x + 12, yy + 11, &cost, 1, rgba(150, 150, 175, 255));
+        if btn(c, inp, x + w - 92, yy - 3, 78, 18, "PLACE", d) {
+            let wx = (inp.mouse_x + c.cam_x as i32 - vw / 2) / TILE;
+            let wy = (inp.mouse_y + c.cam_y as i32 - vh / 2) / TILE;
+            c.send_build(i as u8, wx, wy);
+        }
+        yy += 32;
+    }
+}
+
+// ---- chat (panel 4) ---------------------------------------------------------------
+fn panel_chat(c: &mut Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 420;
+    let h = 220;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "chat  (Enter to send, Esc to close)");
+    let start = c.chat_lines.len().saturating_sub(10);
+    for (i, (col, s)) in c.chat_lines.iter().enumerate().skip(start) {
+        d.text(x + 12, y + 30 + (i - start) as i32 * 12, s, 1, *col);
+    }
+    d.rect(x + 12, y + h - 34, w - 96, 22, rgba(24, 26, 44, 255));
+    d.recto(x + 12, y + h - 34, w - 96, 22, 1, rgba(110, 116, 165, 255));
+    d.text(x + 16, y + h - 31, &c.chat_buf, 1, rgba(235, 238, 255, 255));
+    let _ = vw;
+}
+
+// ---- level editor (panel 8, GM only) ---------------------------------------------
+const BIOME_TOOLS: [(u8, &str); 12] = [
+    (B_GRASS, "grass"),
+    (B_FOREST, "forest"),
+    (B_DESERT, "desert"),
+    (B_SNOW, "snow"),
+    (B_SWAMP, "swamp"),
+    (B_WATER, "water"),
+    (B_ROAD, "road"),
+    (B_PLAZA, "plaza"),
+    (B_COURT, "court"),
+    (B_STONE, "stone"),
+    (B_ARENA, "arena"),
+    (B_INNER, "inner"),
+];
+const NODE_TOOLS: [(u8, &str); 7] = [
+    (N_WOOD, "wood"),
+    (N_STONE, "stone"),
+    (N_IRON, "iron"),
+    (N_HERB, "herb"),
+    (N_SLIME, "slime"),
+    (N_GEM, "gem"),
+    (255, "del"),
+];
+
+fn panel_editor(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 470;
+    let h = 330;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "LEVEL EDITOR (F9 close) — GM only. edits apply live + save to zone deltas");
+
+    // mode row: tile | node | solid | portal | camp
+    let modes = ["TILE", "NODE", "SOLID", "PORTAL", "CAMP"];
+    for (i, m) in modes.iter().enumerate() {
+        if btn(c, inp, x + 12 + i as i32 * 66, y + 26, 60, 18, m, d) {
+            c.sel = if c.sel == i as i32 { -1 } else { i as i32 };
+        }
+    }
+    let mode = if (0..5).contains(&c.sel) { c.sel } else { 0 };
+
+    // tool row
+    let ty0 = y + 50;
+    if mode == 0 {
+        for (i, (b, nm)) in BIOME_TOOLS.iter().enumerate() {
+            let bx = x + 12 + i as i32 * 37;
+            d.rect(bx, ty0, 34, 22, if c.sel == i as i32 + 100 { rgba(70, 74, 120, 255) } else { rgba(24, 26, 42, 255) });
+            d.recto(bx, ty0, 34, 22, 1, rgba(95, 100, 145, 255));
+            d.rect(bx + 4, ty0 + 3, 26, 8, biome_color(*b));
+            d.textc(bx + 17, ty0 + 13, nm, 1, rgba(180, 182, 210, 255));
+            if hot_at(inp, bx, ty0, 34, 22) && inp.lmb_edge {
+                c.sel = i as i32 + 100;
+            }
+        }
+    } else if mode == 1 {
+        for (i, (_n, nm)) in NODE_TOOLS.iter().enumerate() {
+            let bx = x + 12 + i as i32 * 52;
+            if btn(c, inp, bx, ty0, 48, 22, nm, d) {
+                c.sel = i as i32 + 200;
+            }
+        }
+    }
+
+    // actions
+    let ay = y + 80;
+    let wx = (inp.mouse_x + c.cam_x as i32 - vw / 2) / TILE;
+    let wy = (inp.mouse_y + c.cam_y as i32 - vh / 2) / TILE;
+    d.text(x + 12, ay, &format!("cursor: tile ({}, {}) zone {}", wx, wy, c.zone), 1, rgba(150, 150, 180, 255));
+    if btn(c, inp, x + w - 190, ay - 4, 86, 20, "SAVE ZONE", d) {
+        c.send_save_level(c.zone);
+    }
+    if btn(c, inp, x + w - 100, ay - 4, 86, 20, "RESET ZONE", d) {
+        c.send_reset_level(c.zone);
+    }
+
+    // paint hint + live paint (LMB in world area)
+    if inp.lmb && inp.lmb_edge {
+        if inp.mouse_x < x || inp.mouse_x > x + w || inp.mouse_y < y || inp.mouse_y > y + h {
+            // click in world: apply editor action at cursor tile
+            if c.sel >= 100 && c.sel < 100 + 12 {
+                let b = BIOME_TOOLS[(c.sel - 100) as usize].0;
+                c.send_edit_tile(c.zone, wx, wy, b, 0, 0);
+            } else if c.sel >= 200 {
+                let n = NODE_TOOLS[(c.sel - 200) as usize].0;
+                c.send_edit_node(c.zone, wx, wy, n);
+            } else if c.sel == 2 {
+                // solid toggle: re-read current solid under cursor
+                let i = (wy * c.map_w + wx) as usize;
+                let cur = if i < c.solid.len() { c.solid[i] } else { 0 };
+                let b = if i < c.biome.len() { c.biome[i] } else { B_GRASS };
+                c.send_edit_tile(c.zone, wx, wy, b, if cur == 1 { 0 } else { 1 }, 0);
+            } else if c.sel == 3 {
+                c.send_edit_portal(c.zone, wx, wy, c.zone + 1);
+            } else if c.sel == 4 {
+                c.send_edit_camp(c.zone, wx, wy);
+            }
+        }
+    }
+    d.text(x + 12, y + h - 22, "LMB world tile to paint (mode+tool). PORTAL target = zone+1. RESET restores seed baseline.", 1, rgba(130, 132, 155, 255));
+}
+
+// ============================================================================
+// end of panels
+// ============================================================================

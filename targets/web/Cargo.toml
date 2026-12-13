@@ -1,0 +1,16 @@
+[package]
+name = "aetheria-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aetheria web target (wasm32)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lf-core = { path = "../../crates/lf-core" }
+lf-world = { path = "../../crates/lf-world" }
+lf-rpg = { path = "../../crates/lf-rpg" }
+lf-net = { path = "../../crates/lf-net" }
+lf-game = { path = "../../game" }

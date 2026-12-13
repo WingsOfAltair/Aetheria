@@ -1,0 +1,934 @@
+//! ============================================================================
+//! AETHERIA ONLINE SERVER — Lumenforge engine
+//! std-only: TCP listener + hand-rolled WebSocket (RFC 6455) on :1337
+//! Authoritative world: WorldSim @ 20 Hz, anti-cheat + saves in SQLite,
+//! also serves the web client (web/dist) over plain HTTP on the same port.
+//! ============================================================================
+
+mod ws;
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lf_net::{
+    encode_frame, encode_item, peek_frame,
+    R, W,
+    M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT,
+    M_CREA_DEL, M_CREA_DONE, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
+    M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
+    M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE,
+    M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL,
+    M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
+    M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
+};
+use lf_game::{Action, SaveSystem, SimEvent, WorldSim};
+
+const PORT: u16 = 1337;
+const TICK_MS: u64 = 50; // 20 Hz
+const M_DISCONNECT: u16 = 64; // internal: client thread gone
+
+type Inbound = (u32, u16, Vec<u8>); // slot, msg_id, payload
+
+/// Messages for a client's writer thread: a payload frame, or a directive
+/// to close the TCP connection (used by kicks so the client gets a clean
+/// close and reconnects to a fresh slot instead of a half-dead one).
+enum WMsg {
+    Frame(Vec<u8>),
+    Close,
+    /// Idle keepalive ping (opcode 0x9): sent when a client's read times out so
+    /// a quiet connection (title/selection screens send nothing) isn't torn
+    /// down by the 15 s read timeout. Browsers auto-pong; a dead client
+    /// eventually fails the ping write.
+    Ping,
+}
+
+// ---------------------------------------------------------------------------
+// Shared world
+// ---------------------------------------------------------------------------
+struct World {
+    sim: WorldSim,
+    saves: Option<SaveSystem>,
+    world_version: u32,
+    clients: HashMap<u32, Sender<WMsg>>,
+    slot_zone: HashMap<u32, u32>,
+    tick_n: u64,
+}
+
+impl World {
+    fn client_pid(&self, slot: u32) -> u32 {
+        if let Some(p) = self.sim.players.iter().find(|p| p.net_slot == slot) {
+            return p.id;
+        }
+        0
+    }
+
+    fn send(&self, slot: u32, frame: &[u8]) {
+        if let Some(tx) = self.clients.get(&slot) {
+            let _ = tx.send(WMsg::Frame(frame.to_vec()));
+        }
+    }
+
+    fn broadcast(&self, frame: &[u8]) {
+        for tx in self.clients.values() {
+            let _ = tx.send(WMsg::Frame(frame.to_vec()));
+        }
+    }
+
+    // ----- join / leave -----------------------------------------------------
+    fn hello(&mut self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let name = r.strf(20).trim().to_string();
+        let cls = r.u8() as u32;
+        let lvl = r.u16() as u32;
+        let want_gm = r.u8() != 0;
+        self.join_char(slot, &name, cls, lvl, want_gm);
+    }
+
+    /// M_CREA_REQ — the title/creation screen's join request: the same
+    /// identity fields as M_HELLO plus race and nine stat slots. Stats are
+    /// derived server-side from class/level (like a plain join), so only the
+    /// name, class, level and GM flag matter here. Replies M_CREA_DONE after
+    /// the full state so the client flips out of the title screen.
+    fn crea_req(&mut self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let _sub = r.u8();
+        let name = r.strf(20).trim().to_string();
+        let cls = r.u8() as u32;
+        let _race = r.u8();
+        let lvl = r.u16() as u32;
+        let want_gm = r.u8() != 0;
+        for _ in 0..9 {
+            let _ = r.u16(); // creation stats — derived server-side
+        }
+        if name.is_empty() || name.len() > 16 {
+            self.kick(slot, "bad name");
+            return;
+        }
+        println!("[crea] {name}: join request (class {cls} level {lvl})");
+        self.join_char(slot, &name, cls, lvl, want_gm);
+        let mut f = Vec::new();
+        encode_frame(M_CREA_DONE, &[], &mut f);
+        self.send(slot, &f);
+    }
+
+    /// M_CREA_SEL — the selection screen's saved-character list request.
+    /// Replies M_CREA_LIST with every saved character (the client paginates
+    /// the cards client-side, so the whole list is sent from `offset`).
+    fn crea_sel(&mut self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let _sub = r.u8();
+        let offset = r.u32();
+        let _limit = r.u32(); // client paginates locally; send everything
+        self.crea_list_reply(slot, offset);
+    }
+
+    /// M_CREA_DEL — the selection screen's Delete button: drop a saved
+    /// character (all five tables), then reply with the refreshed list so the
+    /// deleted card disappears client-side without a second request.
+    fn crea_del(&mut self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let _sub = r.u8();
+        let name = r.strf(20).trim().to_string();
+        if let Some(s) = &self.saves {
+            if let Err(e) = s.delete(&name) {
+                eprintln!("[crea] delete {}: {}", name, e);
+            }
+        }
+        println!("[crea] {}: deleted", name);
+        self.crea_list_reply(slot, 0);
+    }
+
+    /// Encode the saved-character list reply (M_CREA_LIST, sub_id = 1).
+    fn crea_list_reply(&mut self, slot: u32, offset: u32) {
+        let mut w = W::new();
+        w.u8(1); // sub_id = 1 (selection list)
+        let chars: Vec<(String, u32, u32)> = match &self.saves {
+            Some(s) => s
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .skip(offset as usize)
+                .map(|(n, c, l, _seen)| (n, c, l))
+                .collect(),
+            None => Vec::new(),
+        };
+        w.u32(chars.len() as u32);
+        for (name, cls, level) in chars {
+            w.u32(0); // pid — the selection list carries no entity id
+            w.strf(&name, 20);
+            w.u8(cls.min(255) as u8);
+            w.u8(0); // race — derived server-side
+            w.u8(level.min(255) as u8);
+            w.u8(0); // gm
+            w.u32(0); // xp
+            w.u32(0); // gold
+        }
+        let mut f = Vec::new();
+        encode_frame(M_CREA_LIST, &w.b, &mut f);
+        self.send(slot, &f);
+    }
+
+    /// Shared join core for M_HELLO and M_CREA_REQ: name validation,
+    /// same-socket re-join, cross-socket takeover, saved-character lookup,
+    /// spawn and full-state send.
+    fn join_char(&mut self, slot: u32, name: &str, cls: u32, lvl: u32, want_gm: bool) {
+        if name.is_empty() || name.len() > 16 {
+            self.kick(slot, "bad name");
+            return;
+        }
+        // Re-HELLO on a socket that already has an entity in the world
+        // (key-repeat HELLO spam, or re-joining on the same socket).
+        let old = self.client_pid(slot);
+        if old != 0 {
+            let (oname, obot) = self
+                .sim
+                .player(old)
+                .map(|pl| (pl.name.clone(), pl.bot.is_none()))
+                .unwrap_or_default();
+            if oname == name {
+                // identical re-join: just re-send the full state
+                for f in self.encode_full_for(slot, old) {
+                    self.send(slot, &f);
+                }
+                return;
+            }
+            // switching characters on a live socket: save + drop the old
+            // entity first so two players never share one net_slot
+            if !obot {
+                if let (Some(saves), Some(cs)) = (&self.saves, self.sim.char_snapshot(old)) {
+                    if let Err(e) = saves.save(&cs) {
+                        eprintln!("[db] save {name}: {e}", name = oname);
+                    }
+                }
+                println!("[world] {oname} left the world (switch)");
+            }
+            self.sim.remove_player(old);
+        }
+        // Same name on another live socket = the same character re-joining
+        // from a second session (web tab + desktop client, two browsers…).
+        // Hand the entity over to this socket and close the old one
+        // (standard re-login) instead of rejecting the new client.
+        if let Some(ex) = self
+            .sim
+            .players
+            .iter()
+            .find(|pl| pl.name == name && pl.bot.is_none())
+        {
+            let (pid, old_slot) = (ex.id, ex.net_slot);
+            if let Some(pl) = self.sim.player_mut(pid) {
+                pl.net_slot = slot;
+            }
+            for f in self.encode_full_for(slot, pid) {
+                self.send(slot, &f);
+            }
+            println!("[world] {name} re-joined: slot {slot} takes over slot {old_slot}");
+            self.kick(old_slot, "rejoined from another session");
+            return;
+        }
+        let saved = self.saves.as_ref().and_then(|s| s.load(&name).ok().flatten());
+        let (cls, level, tier, gm) = match &saved {
+            Some(cs) => (cs.cls, cs.level.max(1), cs.tier, cs.gm || want_gm),
+            None => (cls.min(2), lvl.clamp(1, 99), 0, want_gm),
+        };
+        let pid = self.sim.spawn_player(name.to_string(), cls, level, tier, saved.as_ref());
+        if let Some(pl) = self.sim.player_mut(pid) {
+            pl.net_slot = slot;
+            pl.gm = pl.gm || gm;
+        }
+        println!("[world] {name} joined (class {cls} level {level}{gm})");
+        for f in self.encode_full_for(slot, pid) {
+            self.send(slot, &f);
+        }
+    }
+
+    fn kick(&mut self, slot: u32, reason: &str) {
+        // Free the slot's entity (if any) so its name is released and no
+        // half-dead socket keeps a player in the world; save first.
+        let pid = self.client_pid(slot);
+        if pid != 0 {
+            if let Some(pl) = self.sim.player(pid) {
+                if pl.bot.is_none() {
+                    if let (Some(saves), Some(cs)) = (&self.saves, self.sim.char_snapshot(pid)) {
+                        if let Err(e) = saves.save(&cs) {
+                            eprintln!("[db] save {name}: {e}", name = pl.name);
+                        }
+                    }
+                }
+                println!("[world] {name} kicked: {reason}", name = pl.name);
+            }
+            self.sim.remove_player(pid);
+        } else {
+            println!("[world] slot {slot} closed: {reason}");
+        }
+        let mut w = W::new();
+        w.strf(reason, 64);
+        let mut f = Vec::new();
+        encode_frame(M_KICK, &w.into_vec(), &mut f);
+        if let Some(tx) = self.clients.get(&slot) {
+            let _ = tx.send(WMsg::Frame(f));
+            let _ = tx.send(WMsg::Close); // flush KICK, then close the socket
+        }
+        let _ = self.clients.remove(&slot);
+        let _ = self.slot_zone.remove(&slot);
+    }
+
+    fn leave(&mut self, slot: u32) {
+        let pid = self.client_pid(slot);
+        if pid != 0 {
+            if let Some(pl) = self.sim.player(pid) {
+                if pl.bot.is_none() {
+                    if let (Some(saves), Some(cs)) = (&self.saves, self.sim.char_snapshot(pid)) {
+                        if let Err(e) = saves.save(&cs) {
+                            eprintln!("[db] save {name}: {e}", name = pl.name);
+                        }
+                    }
+                }
+                println!("[world] {} left (level {})", pl.name, pl.level);
+            }
+            self.sim.remove_player(pid);
+        }
+        let _ = self.clients.remove(&slot);
+        let _ = self.slot_zone.remove(&slot);
+    }
+
+    // ----- inbound actions ---------------------------------------------------
+    fn handle(&mut self, slot: u32, id: u16, p: &[u8]) {
+        if id == M_DISCONNECT {
+            self.leave(slot);
+            return;
+        }
+        if id == M_HELLO {
+            self.hello(slot, p);
+            return;
+        }
+        if id == M_CREA_REQ {
+            // Title/creation screen join request: the same join core as
+            // M_HELLO plus an M_CREA_DONE ack so the client leaves the
+            // title screen.
+            self.crea_req(slot, p);
+            return;
+        }
+        if id == M_CREA_SEL {
+            // Selection screen saved-character list request.
+            self.crea_sel(slot, p);
+            return;
+        }
+        if id == M_CREA_DEL {
+            // Selection screen Delete button: drop the saved character and
+            // refresh the list in the same reply (no second request needed).
+            self.crea_del(slot, p);
+            return;
+        }
+        if id == M_PING {
+            let mut f = Vec::new();
+            encode_frame(107, p, &mut f);
+            self.send(slot, &f);
+            return;
+        }
+        let pid = self.client_pid(slot);
+        if pid == 0 {
+            return;
+        }
+        let mut r = R::new(p);
+        let a = match id {
+            M_MOVE => {
+                let dx = r.i8();
+                let dy = r.i8();
+                if let Some(pl) = self.sim.player_mut(pid) {
+                    pl.inp.dx = dx;
+                    pl.inp.dy = dy;
+                }
+                return;
+            }
+            M_ATTACK => Action::Attack(r.u32()),
+            M_ABILITY => Action::Ability(r.u8()),
+            M_ITEM_USE => Action::ItemUse(r.u8()),
+            M_INTERACT => Action::Interact(r.u32()),
+            M_CRAFT => Action::Craft(r.u32()),
+            M_BUILD => Action::Build(r.u8(), r.i32(), r.i32()),
+            M_ENCHANT => Action::Enchant(r.u8()),
+            M_SHOP_BUY => Action::ShopBuy(r.u32()),
+            M_SHOP_SELL => Action::ShopSell(r.u8()),
+            M_EQUIP => Action::Equip(r.u8()),
+            M_MOVE_ITEM => Action::MoveItem(r.u8(), r.u8()),
+            M_TRADE_REQ => Action::TradeReq(r.u32()),
+            M_TRADE_OFFER => Action::TradeOffer(r.u8(), r.u32(), r.u32()),
+            M_TRADE_CONFIRM => Action::TradeConfirm,
+            M_TRADE_CANCEL => Action::TradeCancel,
+            M_MERCHANT_LIST => Action::MerchantList(r.u8(), r.u32(), r.u32()),
+            M_MERCHANT_DELIST => Action::MerchantDelist(r.u32()),
+            M_AH_LIST => Action::AhList(r.u8(), r.u32(), r.u32()),
+            M_AH_BID => Action::AhBid(r.u32(), r.u32()),
+            M_AH_BUY => Action::AhBuy(r.u32(), r.u32()),
+            M_AH_CANCEL => Action::AhCancel(r.u32()),
+            M_QUEST_ACCEPT => Action::QuestAccept(r.strf(24)),
+            M_QUEST_ABANDON => Action::QuestAbandon(r.strf(24)),
+            M_PARTY_INVITE => Action::PartyInvite(r.u32()),
+            M_PARTY_LEAVE => Action::PartyLeave,
+            M_CHAT => Action::Chat(String::from_utf8_lossy(p).into_owned()),
+            M_GM_SPAWN_BOT => Action::GmSpawn(r.u8(), r.strf(20), r.u8(), r.u8(), r.u16()),
+            M_GM_KICK_BOT => Action::GmKick(r.u32()),
+            M_GM_TELEPORT => Action::GmTeleport(r.i32(), r.i32()),
+            M_SAVE_REQ => Action::SaveReq,
+            M_EDIT_TILE => Action::EditTile(r.u32(), r.i32(), r.i32(), r.u8(), r.u8(), r.u8()),
+            M_EDIT_NODE => Action::EditNode(r.u32(), r.i32(), r.i32(), r.u8()),
+            M_EDIT_CAMP => Action::EditCamp(r.u32(), r.i32(), r.i32()),
+            M_EDIT_PORTAL => Action::EditPortal(r.u32(), r.i32(), r.i32(), r.u32()),
+            M_SAVE_LEVEL => Action::SaveLevel(r.u32()),
+            M_RESET_LEVEL => Action::ResetLevel(r.u32()),
+            _ => return,
+        };
+        // level-editor actions mutate the map -> re-sync that zone to everyone
+        let edit_zone = match &a {
+            Action::EditTile(z, _, _, _, _, _)
+            | Action::EditNode(z, _, _, _)
+            | Action::EditCamp(z, _, _)
+            | Action::EditPortal(z, _, _, _)
+            | Action::SaveLevel(z)
+            | Action::ResetLevel(z) => Some(*z),
+            _ => None,
+        };
+        self.sim.add_action(pid, a);
+        if let Some(z) = edit_zone {
+            self.world_version += 1;
+            println!("[world] map edited in zone {z} -> re-sync");
+            for f in self.encode_zone_bundle(z) {
+                self.broadcast(&f);
+            }
+        }
+    }
+
+    // ----- full state encoders ----------------------------------------------
+    fn encode_zone_bundle(&self, zone: u32) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let Some(map) = self.sim.zones.get(zone as usize) else {
+            return out;
+        };
+        // sub 0: header
+        let mut w = W::new();
+        w.u8(0);
+        w.u32(zone);
+        w.i32(map.w);
+        w.i32(map.h);
+        w.u16(32); // rows per chunk
+        frame(&mut out, M_FULL, w);
+        // sub 1: map chunks (32 rows each: biome, solid, deco per tile)
+        let rows = 32u16;
+        for r0 in (0..map.h as u16).step_by(rows as usize) {
+            let mut w = W::new();
+            w.u8(1);
+            w.u32(zone);
+            w.u16(r0);
+            for ry in r0 as i32..((r0 as i32) + 32).min(map.h) {
+                for rx in 0..map.w {
+                    let i = (ry * map.w + rx) as usize;
+                    w.u8(map.biome[i]);
+                    w.u8(map.solid[i]);
+                    w.u8(map.deco[i]);
+                }
+            }
+            if w.b.len() > 65535 {
+                eprintln!("[net] map chunk too large ({}), skipping", w.b.len());
+                continue;
+            }
+            frame(&mut out, M_FULL, w);
+        }
+        // sub 2: zone statics (portals, nodes, npcs)
+        let mut w = W::new();
+        w.u8(2);
+        w.u32(zone);
+        let portals: Vec<_> = map.portals.iter().collect();
+        w.u32(portals.len() as u32);
+        for p in &portals {
+            w.i32(p.x);
+            w.i32(p.y);
+            w.u32(p.target);
+        }
+        let nodes: Vec<_> = self.sim.nodes.iter().filter(|n| n.zone == zone).collect();
+        w.u32(nodes.len() as u32);
+        for n in &nodes {
+            w.u32(n.id);
+            w.i32(n.x);
+            w.i32(n.y);
+            w.u8(n.ty);
+            w.u32(n.uses);
+        }
+        let npcs: Vec<_> = self.sim.npcs.iter().filter(|n| n.zone == zone).collect();
+        w.u32(npcs.len() as u32);
+        for n in &npcs {
+            w.u32(n.id);
+            w.strf(&n.name, 20);
+            w.strf(&n.role, 24);
+            w.f32(n.x);
+            w.f32(n.y);
+        }
+        frame(&mut out, M_FULL, w);
+        out
+    }
+
+    fn encode_self(&self, pid: u32) -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(3);
+        w.u32(pid);
+        if let Some(p) = self.sim.player(pid) {
+            w.strf(&p.name, 20);
+            w.u8(p.cls as u8);
+            w.u32(p.level);
+            w.u32(p.xp);
+            w.u32(p.gold);
+            w.u32(p.tier);
+            w.f32(p.hp);
+            w.f32(p.maxhp);
+            w.f32(p.mp);
+            w.f32(p.maxmp);
+            w.u32(p.inv.len() as u32);
+            for it in &p.inv {
+                encode_item(it, &mut w);
+            }
+            w.u32(3); // eq slots
+            for s in 0..3 {
+                match &p.eq[s] {
+                    Some(it) => {
+                        w.u8(1);
+                        encode_item(it, &mut w);
+                    }
+                    None => w.u8(0),
+                }
+            }
+            w.u32(p.chest.len() as u32);
+            for it in &p.chest {
+                encode_item(it, &mut w);
+            }
+            let quests: Vec<_> = p.quests.iter().collect();
+            w.u32(quests.len() as u32);
+            for (key, qs) in &quests {
+                w.strf(key, 24);
+                w.u8(qs.status);
+                w.u32(qs.count);
+            }
+        }
+        frame_vec(M_FULL, w)
+    }
+
+    fn encode_full_for(&mut self, slot: u32, pid: u32) -> Vec<Vec<u8>> {
+        let zone = self.sim.player(pid).map(|p| p.zone).unwrap_or(0);
+        let mut out = self.encode_zone_bundle(zone);
+        out.push(self.encode_self(pid));
+        self.slot_zone.insert(slot, zone);
+        out
+    }
+
+    // ----- per-tick entity update --------------------------------------------
+    fn encode_ent_upd(&self) -> Vec<u8> {
+        let mut w = W::new();
+        w.u32(self.sim.players.len() as u32);
+        for p in &self.sim.players {
+            w.u32(p.id);
+            w.strf(&p.name, 20);
+            w.u8(p.cls as u8);
+            w.u32(p.zone);
+            w.u8(p.level.min(255) as u8);
+            w.f32(p.x);
+            w.f32(p.y);
+            w.u16(p.hp.min(65535.0) as u16);
+            w.u16(p.maxhp.min(65535.0) as u16);
+            w.u16(p.mp.min(65535.0) as u16);
+            w.u16(p.maxmp.min(65535.0) as u16);
+            w.u32(p.gold);
+            w.u32(p.xp);
+            w.f32(p.facing);
+            let mut flags: u8 = 0;
+            if p.dead { flags |= 1; }
+            if p.bot.is_some() { flags |= 2; }
+            if p.gm { flags |= 4; }
+            if p.combo > 1 { flags |= 8; }
+            w.u8(flags);
+            w.u32(p.target);
+            let max_ench: u32 = p.eq.iter().map(|e| e.as_ref().map(|i| i.enchant).unwrap_or(0)).max().unwrap_or(0);
+            w.u8(max_ench.min(255) as u8);
+        }
+        w.u32(self.sim.monsters.len() as u32);
+        for m in &self.sim.monsters {
+            w.u32(m.id);
+            w.strf(&m.key, 24);
+            w.u32(m.zone);
+            w.f32(m.x);
+            w.f32(m.y);
+            w.u16(m.hp.min(65535.0) as u16);
+            w.u16(m.maxhp.min(65535.0) as u16);
+            w.u8(m.level.min(255) as u8);
+            w.u8((m.size * 10.0).min(255.0) as u8);
+            let mut flags: u8 = 0;
+            if m.boss { flags |= 1; }
+            if m.enraged { flags |= 2; }
+            if m.ranged { flags |= 4; }
+            w.u8(flags);
+            w.u32(m.target);
+        }
+        w.u32(self.sim.projs.len() as u32);
+        for pr in &self.sim.projs {
+            w.f32(pr.x);
+            w.f32(pr.y);
+            w.u8(pr.is_monster as u8);
+        }
+        w.u32(self.sim.ground.len() as u32);
+        for g in &self.sim.ground {
+            w.u32(g.zone);
+            w.f32(g.x);
+            w.f32(g.y);
+            encode_item(&g.item, &mut w);
+        }
+        w.u32(self.sim.buildings.len() as u32);
+        for b in &self.sim.buildings {
+            w.u32(b.zone);
+            w.i32(b.x);
+            w.i32(b.y);
+            w.u8(b.kind as u8);
+            w.u32(b.owner);
+            w.u16(b.hp.min(65535.0) as u16);
+        }
+        frame_vec(M_ENT_UPD, w)
+    }
+
+    fn tick(&mut self, clients: &HashMap<u32, Sender<WMsg>>) {
+        self.tick_n += 1;
+        self.sim.step();
+        // events + entity update: only for clients that actually joined a
+        // character — title/selection screens render no entities, so the
+        // 20 Hz stream stays off idle sockets (a bare handshake alone used to
+        // pull ~230 kB/s of entity data).
+        for ev in self.sim.drain_events() {
+            let mut p = Vec::new();
+            ev.encode(&mut p);
+            let mut f = Vec::new();
+            encode_frame(M_EVT, &p, &mut f);
+            for (slot, tx) in clients {
+                if self.client_pid(*slot) != 0 {
+                    let _ = tx.send(WMsg::Frame(f.clone()));
+                }
+            }
+        }
+        // entity update
+        let f = self.encode_ent_upd();
+        for (slot, tx) in clients {
+            if self.client_pid(*slot) != 0 {
+                let _ = tx.send(WMsg::Frame(f.clone()));
+            }
+        }
+        // zone follow + periodic self sync
+        for (slot, tx) in clients {
+            let pid = self.client_pid(*slot);
+            if pid == 0 {
+                continue;
+            }
+            let zone = self.sim.player(pid).map(|p| p.zone).unwrap_or(0);
+            if self.slot_zone.get(slot).copied().unwrap_or(zone) != zone {
+                self.slot_zone.insert(*slot, zone);
+                for fb in self.encode_zone_bundle(zone) {
+                    let _ = tx.send(WMsg::Frame(fb));
+                }
+            }
+            if self.tick_n % 5 == 0 {
+                let _ = tx.send(WMsg::Frame(self.encode_self(pid)));
+            }
+        }
+    }
+
+    fn autosave(&mut self) {
+        let Some(saves) = &self.saves else { return };
+        let mut n = 0u32;
+        for p in self.sim.players.iter().filter(|p| p.bot.is_none()) {
+            if let Some(cs) = self.sim.char_snapshot(p.id) {
+                match saves.save(&cs) {
+                    Ok(()) => n += 1,
+                    Err(e) => eprintln!("[db] autosave {}: {e}", cs.name),
+                }
+            }
+        }
+        println!("[db] autosaved {n} character(s)");
+    }
+}
+
+fn frame(out: &mut Vec<Vec<u8>>, id: u16, w: W) {
+    let mut f = Vec::new();
+    encode_frame(id, &w.b, &mut f);
+    out.push(f);
+}
+fn frame_vec(id: u16, w: W) -> Vec<u8> {
+    let mut f = Vec::new();
+    encode_frame(id, &w.b, &mut f);
+    f
+}
+
+// ---------------------------------------------------------------------------
+// World loop
+// ---------------------------------------------------------------------------
+fn world_loop(world: Arc<Mutex<World>>, rx: Receiver<Inbound>) {
+    let mut last = Instant::now();
+    let mut next_autosave = last + Duration::from_secs(60);
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok((slot, id, payload)) => {
+                    let mut g = world.lock().unwrap();
+                    g.handle(slot, id, &payload);
+                }
+                Err(_) => break,
+            }
+        }
+        let now = Instant::now();
+        if now.duration_since(last) >= Duration::from_millis(TICK_MS) {
+            last = now;
+            let clients: HashMap<u32, Sender<WMsg>> = {
+                let g = world.lock().unwrap();
+                g.clients.clone()
+            };
+            let mut g = world.lock().unwrap();
+            g.tick(&clients);
+            drop(g);
+            if now > next_autosave {
+                let mut g = world.lock().unwrap();
+                g.autosave();
+                next_autosave = now + Duration::from_secs(60);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client threads
+// ---------------------------------------------------------------------------
+/// Resolve the project base dir: cwd if it looks like the project root,
+/// otherwise walk up from the exe location (target/debug/exe -> target ->
+/// root). Makes the server work no matter which directory it is started
+/// from (so aetheria.sqlite + web/dist are found consistently).
+fn base_dir() -> std::path::PathBuf {
+    let is_base = |p: &std::path::Path| {
+        p.join("web/dist").is_dir() || p.join("game").is_dir()
+    };
+    if let Ok(cwd) = std::env::current_dir() {
+        if is_base(&cwd) {
+            return cwd;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut d = exe.parent().map(|p| p.to_path_buf());
+        while let Some(p) = d {
+            if is_base(&p) {
+                return p;
+            }
+            d = p.parent().map(|p| p.to_path_buf());
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn find_web_root() -> Option<std::path::PathBuf> {
+    let base = base_dir();
+    let cands: Vec<Option<std::path::PathBuf>> = vec![
+        std::env::var("AETHERIA_WEB").ok().map(std::path::PathBuf::from),
+        Some("web/dist".into()),
+        Some("web".into()),
+        Some("targets/web/dist".into()),
+        Some(base.join("web/dist")),
+        Some(base.join("web")),
+    ];
+    for c in cands.into_iter().flatten() {
+        if c.join("index.html").is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn serve_http(stream: &mut TcpStream, path: &str, root: &Option<std::path::PathBuf>) {
+    let body = match root {
+        Some(root) => {
+            let rel = path.trim_start_matches('/');
+            let rel = if rel.is_empty() { "index.html" } else { rel };
+            let rel = rel.split('?').next().unwrap_or("");
+            let safe = rel
+                .split('/')
+                .filter(|s| *s != ".." && *s != "" && *s != ".")
+                .collect::<Vec<_>>()
+                .join("/");
+            let f = root.join(safe);
+            if f.is_file() {
+                std::fs::read(&f).unwrap_or_else(|_| b"404".to_vec())
+            } else {
+                format!(
+                    "<h1>404</h1><p>{path} not found</p><p>Web client: <code>cargo build -p aetheria-web --target wasm32-unknown-unknown</code></p>"
+                )
+                .into_bytes()
+            }
+        }
+        None => b"web/dist not found - build the web target first".to_vec(),
+    };
+    // Extension for the Content-Type. Dotless paths ("/" and friends) serve
+    // index.html, so classify them as html — otherwise the browser sees
+    // application/octet-stream and downloads the page instead of rendering it.
+    let bare = path.split('?').next().unwrap_or("");
+    let ext = if bare.contains('.') {
+        bare.rsplit('.').next().unwrap_or("")
+    } else {
+        "html"
+    };
+    let ctype = match ext {
+        "html" => "text/html",
+        "js" => "text/javascript",
+        "css" => "text/css",
+        "wasm" => "application/wasm",
+        "json" => "application/json",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(&body);
+    let _ = stream.flush();
+}
+
+fn client_loop(stream: TcpStream, world: Arc<Mutex<World>>, in_tx: Sender<Inbound>, slot: u32, web_root: Option<std::path::PathBuf>) {
+    let mut stream = stream;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    match ws::ws_upgrade(&mut stream) {
+        Ok(()) => {}
+        Err((path, _raw)) => {
+            serve_http(&mut stream, &path, &web_root);
+            return;
+        }
+        Err((e, _)) => {
+            eprintln!("[net] slot {slot}: handshake error: {e}");
+            return;
+        }
+    }
+    let (out_tx, out_rx) = mpsc::channel::<WMsg>();
+    {
+        let mut g = world.lock().unwrap();
+        // clone: the read loop keeps a sender for the idle keepalive ping
+        g.clients.insert(slot, out_tx.clone());
+        // Push the saved-character list the moment the socket upgrades: every
+        // client (web + desktop) lands on the selection hub without a request
+        // round-trip, so a lost or never-sent M_CREA_SEL can no longer strand
+        // the client on the title screen. The client's own request (sent on
+        // open) just refreshes the list — a harmless duplicate.
+        g.crea_list_reply(slot, 0);
+    }
+    let writer_stream = stream.try_clone().unwrap();
+    let writer = thread::spawn(move || {
+        let mut s = writer_stream;
+        for m in out_rx {
+            match m {
+                WMsg::Frame(f) => {
+                    if ws::ws_write(&mut s, 0x2, &f).is_err() {
+                        break;
+                    }
+                }
+                WMsg::Ping => {
+                    if ws::ws_write(&mut s, 0x9, &[]).is_err() {
+                        break;
+                    }
+                }
+                WMsg::Close => {
+                    // closing one duplicated handle closes the whole
+                    // connection, so the client's read side sees a clean
+                    // EOF immediately and the read loop below exits
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        }
+    });
+    let mut rxbuf = Vec::new();
+    'read: loop {
+        let data = match ws::ws_read(&mut stream, &mut rxbuf) {
+            Ok(d) => d,
+            Err(e) => {
+                if e.contains("ws-read-timeout") || e.contains("timed out") || e.contains("10060") {
+                    // Idle keepalive: ping instead of tearing the connection
+                    // down (see WMsg::Ping). Windows reports the read timeout
+                    // as os error 10060 — match every spelling.
+                    let _ = out_tx.send(WMsg::Ping);
+                    continue 'read;
+                }
+                eprintln!("[net] slot {slot}: {e}");
+                break 'read;
+            }
+        };
+        let mut off = 0;
+        while let Some((id, len)) = peek_frame(&data[off..]) {
+            let payload = data[off + 4..off + 4 + len].to_vec();
+            if in_tx.send((slot, id, payload)).is_err() {
+                break 'read;
+            }
+            off += 4 + len;
+        }
+    }
+    let _ = in_tx.send((slot, M_DISCONNECT, Vec::new()));
+    let _ = writer.join();
+}
+
+// ---------------------------------------------------------------------------
+fn main() {
+    println!("=================================================");
+    println!("  AETHERIA ONLINE — Lumenforge engine server");
+    println!("=================================================");
+    let sim = WorldSim::new(0xA353, "Aetheria");
+    let base = base_dir();
+    let db_path = base.join("aetheria.sqlite").to_string_lossy().into_owned();
+    let saves = match SaveSystem::open(&sim.world_name, &db_path) {
+        Ok(s) => {
+            let n = s.list().map(|v| v.len()).unwrap_or(0);
+            println!("[db] SQLite OK — {n} saved character(s)");
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("[db] SQLite unavailable ({e}) — persistence off");
+            None
+        }
+    };
+    let world = Arc::new(Mutex::new(World {
+        sim,
+        saves,
+        world_version: 0,
+        clients: HashMap::new(),
+        slot_zone: HashMap::new(),
+        tick_n: 0,
+    }));
+    let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap_or_else(|e| {
+        eprintln!("[net] bind :{PORT} failed: {e}");
+        std::process::exit(1);
+    });
+    println!("[net] WebSocket + HTTP on http://localhost:{PORT}");
+    let (in_tx, in_rx) = mpsc::channel::<Inbound>();
+    let wworld = world.clone();
+    let _wt = thread::spawn(move || world_loop(wworld, in_rx));
+    let web_root = find_web_root();
+    if let Some(r) = &web_root {
+        println!("[web] serving {} as /", r.display());
+    } else {
+        println!("[web] web/dist not found — desktop client unaffected");
+    }
+    let mut slots: u32 = 1;
+    for st in listener.incoming() {
+        let Ok(stream) = st else { continue };
+        let _ = stream.set_nodelay(true);
+        let w = world.clone();
+        let itx = in_tx.clone();
+        let slot = slots;
+        slots += 1;
+        let wr = web_root.clone();
+        thread::spawn(move || client_loop(stream, w, itx, slot, wr));
+    }
+}

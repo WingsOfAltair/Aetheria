@@ -1,0 +1,10 @@
+[package]
+name = "lf-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lumenforge netcode: binary protocol codec, snapshot/delta encoding"
+
+[dependencies]
+lf-core = { path = "../lf-core" }
+lf-rpg = { path = "../lf-rpg" }

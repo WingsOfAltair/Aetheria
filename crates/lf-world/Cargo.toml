@@ -1,0 +1,9 @@
+[package]
+name = "lf-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lumenforge world: deterministic map generation, A* pathfinding, tile physics"
+
+[dependencies]
+lf-core = { path = "../lf-core" }

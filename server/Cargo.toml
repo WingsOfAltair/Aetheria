@@ -1,0 +1,13 @@
+[package]
+name = "aetheria-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aetheria online server: std-only WebSocket + static hosting, world rooms"
+
+[dependencies]
+lf-core = { path = "../crates/lf-core" }
+lf-world = { path = "../crates/lf-world" }
+lf-rpg = { path = "../crates/lf-rpg" }
+lf-net = { path = "../crates/lf-net" }
+lf-game = { path = "../game" }

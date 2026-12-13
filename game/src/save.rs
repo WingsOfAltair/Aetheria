@@ -1,0 +1,431 @@
+//! Character persistence in SQLite (via the std-only lf-db FFI bridge).
+//! One `SaveSystem` per world; characters are keyed by (world, name).
+//!
+//! Tables: characters, char_inv, char_eq, char_chest, char_quests.
+
+use lf_db::{Db, Value};
+use lf_rpg::{Item, ItemKind, Slot};
+use crate::sim::Player;
+
+// ---------------------------------------------------------------------------
+// Serializable item / character records
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug, Default)]
+pub struct ItemSave {
+    pub key: String,
+    pub name: String,
+    pub kind: u8,
+    pub slot: Option<u8>,
+    pub rarity: u32,
+    pub count: u32,
+    pub atk: u32,
+    pub def: u32,
+    pub hp: u32,
+    pub mp: u32,
+    pub spd: u32,
+    pub crit: u32,
+    pub dodge: u32,
+    pub heal: u32,
+    pub mana: u32,
+    pub enchant: i32,
+    pub val: u32,
+}
+
+impl ItemSave {
+    pub fn from_item(it: &Item) -> Self {
+        ItemSave {
+            key: it.key.clone(),
+            name: it.name.clone(),
+            kind: it.kind as u8,
+            slot: it.slot.map(|s| s as u8),
+            rarity: it.rarity,
+            count: it.count,
+            atk: it.atk.round() as u32,
+            def: it.def.round() as u32,
+            hp: it.hp.round() as u32,
+            mp: it.mp.round() as u32,
+            spd: it.spd.round() as u32,
+            crit: it.crit.round() as u32,
+            dodge: it.dodge.round() as u32,
+            heal: it.heal.round() as u32,
+            mana: it.mana.round() as u32,
+            enchant: it.enchant as i32,
+            val: it.val,
+        }
+    }
+}
+
+pub fn save_to_item(s: ItemSave) -> Item {
+    let kind = match s.kind {
+        1 => ItemKind::Armor,
+        2 => ItemKind::Trinket,
+        3 => ItemKind::Potion,
+        4 => ItemKind::Material,
+        _ => ItemKind::Weapon,
+    };
+    let slot = s.slot.map(|v| match v {
+        1 => Slot::Armor,
+        2 => Slot::Trinket,
+        _ => Slot::Weapon,
+    });
+    Item {
+        key: s.key,
+        name: s.name,
+        kind,
+        slot,
+        rarity: s.rarity,
+        count: s.count,
+        atk: s.atk as f32,
+        def: s.def as f32,
+        hp: s.hp as f32,
+        mp: s.mp as f32,
+        spd: s.spd as f32,
+        crit: s.crit as f32,
+        dodge: s.dodge as f32,
+        heal: s.heal as f32,
+        mana: s.mana as f32,
+        enchant: s.enchant as u32,
+        val: s.val,
+    }
+}
+
+pub fn saves_to_items(v: &[ItemSave]) -> Vec<Item> {
+    v.iter().map(|s| save_to_item(s.clone())).collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct CharSave {
+    pub world: String,
+    pub name: String,
+    pub cls: u32,
+    pub level: u32,
+    pub xp: u32,
+    pub gold: u32,
+    pub tier: u32,
+    pub gm: bool,
+    pub respawn: [f32; 3],
+    pub inv: Vec<ItemSave>,
+    pub eq: Vec<Option<ItemSave>>,
+    pub chest: Vec<ItemSave>,
+    /// (quest key, status, progress count)
+    pub quests: Vec<(String, u8, u32)>,
+    pub last_seen: i64,
+}
+
+impl Default for CharSave {
+    fn default() -> Self {
+        CharSave {
+            world: String::new(),
+            name: String::new(),
+            cls: 0,
+            level: 1,
+            xp: 0,
+            gold: 0,
+            tier: 0,
+            gm: false,
+            respawn: [1.0, 0.0, 0.0],
+            inv: Vec::new(),
+            eq: Vec::new(),
+            chest: Vec::new(),
+            quests: Vec::new(),
+            last_seen: 0,
+        }
+    }
+}
+
+pub fn player_to_save(p: &Player) -> CharSave {
+    CharSave {
+        world: String::new(), // filled in by the SaveSystem
+        name: p.name.clone(),
+        cls: p.cls,
+        level: p.level,
+        xp: p.xp,
+        gold: p.gold,
+        tier: p.tier,
+        gm: p.gm,
+        respawn: [p.respawn.0 as f32, p.respawn.1, p.respawn.2],
+        inv: p.inv.iter().map(ItemSave::from_item).collect(),
+        eq: p.eq.iter().map(|i| i.as_ref().map(ItemSave::from_item)).collect(),
+        chest: p.chest.iter().map(ItemSave::from_item).collect(),
+        quests: p
+            .quests
+            .iter()
+            .map(|(k, s)| (k.clone(), s.status, s.count))
+            .collect(),
+        last_seen: now(),
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// SaveSystem
+// ---------------------------------------------------------------------------
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS characters(
+        world TEXT NOT NULL, name TEXT NOT NULL,
+        cls INTEGER, level INTEGER, xp INTEGER, gold INTEGER, tier INTEGER, gm INTEGER,
+        rz REAL, rx REAL, ry REAL, last_seen INTEGER,
+        PRIMARY KEY(world, name))",
+    "CREATE TABLE IF NOT EXISTS char_inv(
+        world TEXT, name TEXT, idx INTEGER, key TEXT, iname TEXT,
+        kind INTEGER, slot INTEGER, rarity INTEGER, count INTEGER,
+        atk INTEGER, def INTEGER, hp INTEGER, mp INTEGER,
+        spd INTEGER, crit INTEGER, dodge INTEGER, heal INTEGER, mana INTEGER,
+        enchant INTEGER, val INTEGER,
+        PRIMARY KEY(world, name, idx))",
+    "CREATE TABLE IF NOT EXISTS char_eq(
+        world TEXT, name TEXT, slot INTEGER, key TEXT, iname TEXT,
+        kind INTEGER, slot2 INTEGER, rarity INTEGER, count INTEGER,
+        atk INTEGER, def INTEGER, hp INTEGER, mp INTEGER,
+        spd INTEGER, crit INTEGER, dodge INTEGER, heal INTEGER, mana INTEGER,
+        enchant INTEGER, val INTEGER,
+        PRIMARY KEY(world, name, slot))",
+    "CREATE TABLE IF NOT EXISTS char_chest(
+        world TEXT, name TEXT, idx INTEGER, key TEXT, iname TEXT,
+        kind INTEGER, slot INTEGER, rarity INTEGER, count INTEGER,
+        atk INTEGER, def INTEGER, hp INTEGER, mp INTEGER,
+        spd INTEGER, crit INTEGER, dodge INTEGER, heal INTEGER, mana INTEGER,
+        enchant INTEGER, val INTEGER,
+        PRIMARY KEY(world, name, idx))",
+    "CREATE TABLE IF NOT EXISTS char_quests(
+        world TEXT, name TEXT, key TEXT, status INTEGER, count INTEGER,
+        PRIMARY KEY(world, name, key))",
+];
+
+/// Escape a string for embedding into a SQL literal (query() has no params).
+fn q(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub struct SaveSystem {
+    db: Db,
+    pub world: String,
+}
+
+impl SaveSystem {
+    /// (dll path, sqlite version) when a working SQLite is found
+    pub fn available() -> Option<(String, String)> {
+        lf_db::available()
+    }
+
+    pub fn open(world: &str, path: &str) -> Result<Self, String> {
+        let db = Db::open(path)?;
+        for stmt in SCHEMA {
+            db.execute(stmt)?;
+        }
+        Ok(SaveSystem { db, world: world.to_string() })
+    }
+
+    pub fn version(&self) -> String {
+        self.db.version()
+    }
+
+    /// persist a character (upsert + full replacement of inventory/quests)
+    pub fn save(&self, cs: &CharSave) -> Result<(), String> {
+        let w = &self.world;
+        let n = &cs.name;
+        let db = &self.db;
+
+        db.exec(
+            "DELETE FROM characters WHERE world=? AND name=?",
+            &[Value::Text(w.clone()), Value::Text(n.clone())],
+        )?;
+        db.exec(
+            "INSERT INTO characters(world,name,cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            &[
+                Value::Text(w.clone()),
+                Value::Text(n.clone()),
+                Value::Int(cs.cls as i64),
+                Value::Int(cs.level as i64),
+                Value::Int(cs.xp as i64),
+                Value::Int(cs.gold as i64),
+                Value::Int(cs.tier as i64),
+                Value::Int(cs.gm as i64),
+                Value::Real(cs.respawn[0] as f64),
+                Value::Real(cs.respawn[1] as f64),
+                Value::Real(cs.respawn[2] as f64),
+                Value::Int(cs.last_seen),
+            ],
+        )?;
+
+        let tables: Vec<(&str, &str, Box<dyn Iterator<Item = (i64, &ItemSave)>>)> = vec![
+            // (table, key column: char_inv/char_chest use `idx`, char_eq uses `slot`
+            //  as its position PK and stores the item's slot in `slot2`)
+            ("char_inv", "idx", Box::new(cs.inv.iter().enumerate().map(|(i, it)| (i as i64, it)))),
+            ("char_chest", "idx", Box::new(cs.chest.iter().enumerate().map(|(i, it)| (i as i64, it)))),
+            ("char_eq", "slot", Box::new(cs.eq.iter().enumerate().filter_map(|(i, it)| it.as_ref().map(|it| (i as i64, it))))),
+        ];
+        for (table, keycol, rows) in tables {
+            db.exec(
+                &format!("DELETE FROM {} WHERE world=? AND name=?", table),
+                &[Value::Text(w.clone()), Value::Text(n.clone())],
+            )?;
+            for (idx, it) in rows {
+                insert_item_row(db, table, keycol, w, n, idx, it)?;
+            }
+        }
+
+        db.exec(
+            "DELETE FROM char_quests WHERE world=? AND name=?",
+            &[Value::Text(w.clone()), Value::Text(n.clone())],
+        )?;
+        for (k, s, c) in &cs.quests {
+            db.exec(
+                "INSERT INTO char_quests(world,name,key,status,count) VALUES(?,?,?,?,?)",
+                &[
+                    Value::Text(w.clone()),
+                    Value::Text(n.clone()),
+                    Value::Text(k.clone()),
+                    Value::Int(*s as i64),
+                    Value::Int(*c as i64),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// load a character (None = never played on this world)
+    pub fn load(&self, name: &str) -> Result<Option<CharSave>, String> {
+        let w = &self.world;
+        let db = &self.db;
+        let row = db.exec(
+            "SELECT cls,level,xp,gold,tier,gm,rz,rx,ry,last_seen FROM characters WHERE world=? AND name=?",
+            &[Value::Text(w.clone()), Value::Text(name.to_string())],
+        )?;
+        let Some(r) = row else { return Ok(None) };
+        let mut cs = CharSave {
+            world: w.clone(),
+            name: name.to_string(),
+            cls: r.get(0).as_i64() as u32,
+            level: r.get(1).as_i64().max(1) as u32,
+            xp: r.get(2).as_i64() as u32,
+            gold: r.get(3).as_i64() as u32,
+            tier: r.get(4).as_i64() as u32,
+            gm: r.get(5).as_i64() != 0,
+            respawn: [r.get(6).as_f64() as f32, r.get(7).as_f64() as f32, r.get(8).as_f64() as f32],
+            inv: Vec::new(),
+            eq: Vec::new(),
+            chest: Vec::new(),
+            quests: Vec::new(),
+            last_seen: r.get(9).as_i64(),
+        };
+
+        let sql = &format!(
+            "SELECT key,iname,kind,slot,rarity,count,atk,def,hp,mp,spd,crit,dodge,heal,mana,enchant,val FROM char_inv WHERE world={} AND name={} ORDER BY idx",
+            q(w), q(name)
+        );
+        for r in db.query(sql)? {
+            cs.inv.push(item_from_row(&r));
+        }
+        let sql = &format!(
+            "SELECT key,iname,kind,slot2,rarity,count,atk,def,hp,mp,spd,crit,dodge,heal,mana,enchant,val FROM char_eq WHERE world={} AND name={} ORDER BY slot",
+            q(w), q(name)
+        );
+        for r in db.query(sql)? {
+            cs.eq.push(Some(item_from_row(&r)));
+        }
+        let sql = &format!(
+            "SELECT key,iname,kind,slot,rarity,count,atk,def,hp,mp,spd,crit,dodge,heal,mana,enchant,val FROM char_chest WHERE world={} AND name={} ORDER BY idx",
+            q(w), q(name)
+        );
+        for r in db.query(sql)? {
+            cs.chest.push(item_from_row(&r));
+        }
+        let sql = &format!(
+            "SELECT key,status,count FROM char_quests WHERE world={} AND name={}",
+            q(w), q(name)
+        );
+        for r in db.query(sql)? {
+            cs.quests.push((r.get(0).as_str(), r.get(1).as_i64() as u8, r.get(2).as_i64() as u32));
+        }
+        Ok(Some(cs))
+    }
+
+    /// (name, class, level, last_seen) for the character select screen
+    pub fn list(&self) -> Result<Vec<(String, u32, u32, i64)>, String> {
+        let sql = format!(
+            "SELECT name,cls,level,last_seen FROM characters WHERE world={} ORDER BY name",
+            q(&self.world)
+        );
+        let mut out = Vec::new();
+        for r in self.db.query(&sql)? {
+            out.push((r.get(0).as_str(), r.get(1).as_i64() as u32, r.get(2).as_i64() as u32, r.get(3).as_i64()));
+        }
+        Ok(out)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        let w = &self.world;
+        let db = &self.db;
+        for t in ["characters", "char_inv", "char_eq", "char_chest", "char_quests"] {
+            db.exec(
+                &format!("DELETE FROM {} WHERE world=? AND name=?", t),
+                &[Value::Text(w.clone()), Value::Text(name.to_string())],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn insert_item_row(db: &Db, table: &str, keycol: &str, w: &str, n: &str, idx: i64, it: &ItemSave) -> Result<(), String> {
+    // keycol: position column (`idx` for inv/chest, `slot` for eq)
+    // the item's own slot goes to `slot` (inv/chest) or `slot2` (eq)
+    let slotcol = if keycol == "slot" { "slot2" } else { "slot" };
+    db.exec(
+        &format!(
+            "INSERT INTO {}(world,name,{kc},key,iname,kind,{sc},rarity,count,atk,def,hp,mp,spd,crit,dodge,heal,mana,enchant,val) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            table, kc = keycol, sc = slotcol
+        ),
+        &[
+            Value::Text(w.to_string()),
+            Value::Text(n.to_string()),
+            Value::Int(idx),
+            Value::Text(it.key.clone()),
+            Value::Text(it.name.clone()),
+            Value::Int(it.kind as i64),
+            Value::Int(match it.slot { Some(s) => s as i64, None => -1 }),
+            Value::Int(it.rarity as i64),
+            Value::Int(it.count as i64),
+            Value::Int(it.atk as i64),
+            Value::Int(it.def as i64),
+            Value::Int(it.hp as i64),
+            Value::Int(it.mp as i64),
+            Value::Int(it.spd as i64),
+            Value::Int(it.crit as i64),
+            Value::Int(it.dodge as i64),
+            Value::Int(it.heal as i64),
+            Value::Int(it.mana as i64),
+            Value::Int(it.enchant as i64),
+            Value::Int(it.val as i64),
+        ],
+    )?;
+    Ok(())
+}
+
+fn item_from_row(r: &lf_db::Row) -> ItemSave {
+    ItemSave {
+        key: r.get(0).as_str(),
+        name: r.get(1).as_str(),
+        kind: r.get(2).as_i64() as u8,
+        slot: if r.get(3).is_null() || r.get(3).as_i64() < 0 { None } else { Some(r.get(3).as_i64() as u8) },
+        rarity: r.get(4).as_i64() as u32,
+        count: r.get(5).as_i64().max(1) as u32,
+        atk: r.get(6).as_i64() as u32,
+        def: r.get(7).as_i64() as u32,
+        hp: r.get(8).as_i64() as u32,
+        mp: r.get(9).as_i64() as u32,
+        spd: r.get(10).as_i64() as u32,
+        crit: r.get(11).as_i64() as u32,
+        dodge: r.get(12).as_i64() as u32,
+        heal: r.get(13).as_i64() as u32,
+        mana: r.get(14).as_i64() as u32,
+        enchant: r.get(15).as_i64() as i32,
+        val: r.get(16).as_i64() as u32,
+    }
+}

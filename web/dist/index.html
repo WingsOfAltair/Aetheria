@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aetheria - Lumenforge Engine</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0f111b;
+            color: #e8e8e8;
+            font-family: 'Segoe UI', Tahoma, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            gap: 10px;
+        }
+        #game {
+            position: relative;
+            width: 960px;
+            height: 600px;
+            background: #0f111b;
+            border: 2px solid #3a4a5e;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+            width: 960px;
+            height: 600px;
+        }
+        .status {
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            background: rgba(232, 232, 232, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: #e8e8e8;
+            max-width: 960px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .status.error { background: rgba(255, 82, 82, 0.15); border-color: rgba(255, 82, 82, 0.4); }
+    </style>
+</head>
+<body>
+    <div id="game">
+        <canvas id="canvas" width="960" height="600"></canvas>
+    </div>
+    <div class="status" id="status"></div>
+
+    <!-- cache-bust: IIS serves heuristic Cache-Control headers, so a stale
+         cached aetheria.js (or a stale index.html pinning an old one) can
+         outlive a deploy. Bump ?v= whenever the JS changes; the :1337 server
+         already answers no-store. -->
+    <script src="aetheria.js?v=20261212"></script>
+</body>
+</html>
+

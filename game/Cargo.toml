@@ -1,0 +1,13 @@
+[package]
+name = "lf-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aetheria: authoritative world simulation + shared app (renderer, UI, scenes)"
+
+[dependencies]
+lf-core = { path = "../crates/lf-core" }
+lf-world = { path = "../crates/lf-world" }
+lf-rpg = { path = "../crates/lf-rpg" }
+lf-db = { path = "../crates/lf-db" }
+lf-net = { path = "../crates/lf-net" }

@@ -1,0 +1,2276 @@
+//! WorldSim — the authoritative Aetheria simulation. Runs on the server at a
+//! fixed 30Hz. Clients send intents (Action/ Input); the sim validates
+//! everything and emits SimEvents for VFX/UI. Deterministic world per seed.
+
+use std::collections::HashMap;
+use lf_core::{Rng, dist, dist2, fnv1a, normalize, face_from_vec};
+use lf_world::*;
+use lf_rpg::*;
+use crate::events::*;
+use crate::sim_quest::{Quest, QuestSlot, quest_bank, QUEST_CAP};
+use crate::sim_bot::BotBrain;
+use crate::save::CharSave;
+
+pub const SIM_HZ: u32 = 30;
+pub const DT: f32 = 1.0 / SIM_HZ as f32;
+pub const ZONE_COUNT: usize = 17; // 1 overworld + 4 dungeons x 4 floors
+pub const MAX_PLAYERS: usize = 24;
+pub const GROUND_TTL: f32 = 180.0;
+pub const MON_RESPAWN: f32 = 20.0;
+pub const BOSS_RESPAWN: f32 = 300.0;
+pub const PLAYER_R: f32 = 0.35;
+
+// ---------------------------------------------------------------------------
+// Entities
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug, Default)]
+pub struct Buff {
+    pub name: String,
+    pub t: f32,
+    pub atk: f32,  // percent (0.25 = +25%)
+    pub def: f32,
+    pub crit: f32,
+    pub dodge: f32,
+    pub poison_t: f32,
+    pub poison_dps: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Input {
+    pub dx: i8,
+    pub dy: i8,
+}
+
+/// one-shot player intents (validated by the sim before effect)
+#[derive(Clone)]
+pub enum Action {
+    Attack(u32),            // target monster id (0 = auto nearest)
+    Ability(u8),            // 0..2
+    ItemUse(u8),            // inventory slot
+    Interact(u32),          // entity id: NPC/node/portal/chest/ground (0 = auto nearest)
+    Craft(u32),             // recipe index
+    Build(u8, i32, i32),    // build kind, tile
+    Enchant(u8),            // 0..19 inv slot, 20..22 equipment slot
+    ShopBuy(u32),           // stock index
+    ShopSell(u8),           // inventory slot
+    Equip(u8),              // inventory slot
+    MoveItem(u8, u8),       // reorder
+    ChestStore(u8),         // inv slot -> chest
+    ChestTake(u8),          // chest idx -> inv
+    TradeReq(u32),
+    TradeOffer(u8, u32, u32), // inv slot, count, gold
+    TradeConfirm,
+    TradeCancel,
+    MerchantList(u8, u32, u32), // inv slot, count, price
+    MerchantDelist(u32),
+    AhList(u8, u32, u32),
+    AhBid(u32, u32),
+    AhBuy(u32, u32),
+    AhCancel(u32),
+    QuestAccept(String),
+    QuestAbandon(String),
+    PartyInvite(u32),
+    PartyLeave,
+    Chat(String),
+    GmSpawn(u8, String, u8, u8, u16), // mode, name, cls(255 rand), style(255 rand), level(0 rand)
+    GmKick(u32),
+    GmTeleport(i32, i32),
+    SaveReq,
+    EditTile(u32, i32, i32, u8, u8, u8), // zone, x, y, biome, solid, deco
+    EditNode(u32, i32, i32, u8),         // zone, x, y, ty (255 = remove)
+    EditCamp(u32, i32, i32),             // zone (zone 0 only), x, y
+    EditPortal(u32, i32, i32, u32),      // zone, x, y, target (u32::MAX = remove)
+    SaveLevel(u32),                      // zone
+    ResetLevel(u32),                     // zone
+}
+
+#[derive(Clone, Debug)]
+pub struct TradeState {
+    pub peer: u32,
+    pub item_slot: i8,
+    pub item_cnt: u32,
+    pub gold: u32,
+    pub ready: bool,
+    pub t: f32,
+}
+
+#[derive(Clone)]
+pub struct Player {
+    pub id: u32,
+    pub net_slot: u32, // server connection slot (0 = offline)
+    pub name: String,
+    pub cls: u32,
+    pub zone: u32,
+    pub x: f32,
+    pub y: f32,
+    pub facing: f32,
+    pub hp: f32,
+    pub maxhp: f32,
+    pub mp: f32,
+    pub maxmp: f32,
+    pub level: u32,
+    pub xp: u32,
+    pub gold: u32,
+    pub atk: f32,
+    pub def: f32,
+    pub crit: f32,
+    pub dodge: f32,
+    pub spd: f32,
+    pub rge: f32,
+    pub inv: Vec<Item>,
+    pub eq: [Option<Item>; 3],
+    pub chest: Vec<Item>,
+    pub buffs: Vec<Buff>,
+    pub target: u32,
+    pub combo: u32,
+    pub combo_t: f32,
+    pub atk_cd: f32,
+    pub ab_cd: [f32; 3],
+    pub dead: bool,
+    pub respawn_t: f32,
+    pub respawn: (u32, f32, f32),
+    pub quests: HashMap<String, QuestSlot>,
+    pub bot: Option<BotBrain>,
+    pub gm: bool,
+    pub tier: u32, // premium account tier: 0 free, 1 gold, 2 platinum, 3 diamond
+    pub party: u32,
+    pub trade: Option<TradeState>,
+    pub anim: u8,
+    pub anim_t: f32,
+    pub inp: Input,
+    pub actions: Vec<Action>,
+    pub gather_t: f32,
+    pub gather_node: u32,
+    pub open_npc: u32,
+    pub chat_cd: f32,
+    // anti-cheat
+    pub ac_viol: f32,
+    pub ac_warn: u32,
+    pub ac_frozen: f32,
+    pub ac_atk: f32,
+    pub ac_banned: bool,
+    pub last_pos: (f32, f32),
+}
+
+impl Player {
+    pub fn new(id: u32, name: String, cls: u32, level: u32, x: f32, y: f32, gm: bool) -> Self {
+        let st = player_stats(cls, level, &[None, None, None]);
+        let mut p = Player {
+            id,
+            net_slot: 0,
+            name,
+            cls,
+            zone: 0,
+            x,
+            y,
+            facing: 0.0,
+            hp: st.maxhp,
+            maxhp: st.maxhp,
+            mp: st.maxmp,
+            maxmp: st.maxmp,
+            level,
+            xp: 0,
+            gold: if level > 1 { 50 + level * 20 } else { 20 },
+            atk: st.atk,
+            def: st.def,
+            crit: st.crit,
+            dodge: st.dodge,
+            spd: st.spd,
+            rge: st.rge,
+            inv: Vec::new(),
+            eq: [None, None, None],
+            chest: Vec::new(),
+            buffs: Vec::new(),
+            target: 0,
+            combo: 0,
+            combo_t: 0.0,
+            atk_cd: 0.0,
+            ab_cd: [0.0; 3],
+            dead: false,
+            respawn_t: 0.0,
+            respawn: (0, x, y),
+            quests: HashMap::new(),
+            bot: None,
+            gm,
+            tier: 0,
+            party: 0,
+            trade: None,
+            anim: 0,
+            anim_t: 0.0,
+            inp: Input::default(),
+            actions: Vec::new(),
+            gather_t: 0.0,
+            gather_node: 0,
+            open_npc: 0,
+            chat_cd: 0.0,
+            ac_viol: 0.0,
+            ac_warn: 0,
+            ac_frozen: 0.0,
+            ac_atk: 0.0,
+            ac_banned: false,
+            last_pos: (x, y),
+        };
+        // starter gear
+        let starter = match cls {
+            0 => "sword_wood",
+            1 => "staff_wood",
+            2 => "dagger_wood",
+            _ => "bow_wood",
+        };
+        p.inv.push(item(starter));
+        p.inv.push(item("potion_hp1"));
+        p.inv.push(item("potion_hp1"));
+        p
+    }
+
+    /// effective stats including buffs
+    pub fn stats_eff(&self) -> (f32, f32, f32, f32) {
+        let (mut a, mut d, mut c, mut dg) = (self.atk, self.def, self.crit, self.dodge);
+        for b in &self.buffs {
+            a *= 1.0 + b.atk;
+            d *= 1.0 + b.def;
+            c += b.crit;
+            dg += b.dodge;
+        }
+        (a, d, c, dg)
+    }
+    pub fn is_bot(&self) -> bool { self.bot.is_some() }
+    pub fn is_ranged(&self) -> bool { CLASSES[self.cls as usize].ranged_basic }
+}
+
+#[derive(Clone)]
+pub struct Monster {
+    pub id: u32,
+    pub key: String,
+    pub zone: u32,
+    pub x: f32,
+    pub y: f32,
+    pub hp: f32,
+    pub maxhp: f32,
+    pub atk: f32,
+    pub def: f32,
+    pub level: u32,
+    pub tier: u32,
+    pub size: f32,
+    pub ranged: bool,
+    pub special: SpecialKind,
+    pub summon_key: String,
+    pub boss: bool,
+    pub target: u32,
+    pub atk_cd: f32,
+    pub special_cd: f32,
+    pub summon_done: bool,
+    pub enraged: bool,
+    pub stunned: f32,
+    pub slowed: f32,
+    pub poison_t: f32,
+    pub poison_dps: f32,
+    pub idle_t: f32,
+    pub respawn_t: f32,
+    pub spawn_x: f32,
+    pub spawn_y: f32,
+    pub wander_x: f32,
+    pub wander_y: f32,
+    pub wander_t: f32,
+}
+
+pub struct GroundItem {
+    pub x: f32,
+    pub y: f32,
+    pub item: Item,
+    pub zone: u32,
+    pub ttl: f32,
+}
+
+pub struct Proj {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub owner: u32,
+    pub is_monster: bool,
+    pub atk: f32,
+    pub mult: f32,
+    pub crit: f32,
+    pub aoe: f32,
+    pub kind: u8, // 0 arrow 1 fire 2 ice 3 bolt 4 slime
+    pub life: f32,
+    pub zone: u32,
+}
+
+#[derive(Clone)]
+pub struct Building {
+    pub zone: u32,
+    pub x: i32,
+    pub y: i32,
+    pub kind: BuildKind,
+    pub hp: f32,
+    pub ttl: f32,
+    pub owner: u32,
+    pub solid: bool,
+}
+
+#[derive(Clone)]
+pub struct Listing {
+    pub id: u32,
+    pub kind: u8, // 0 auction 1 merchant
+    pub owner: u32,
+    pub item: Item,
+    pub price: u32,
+    pub bid: u32,
+    pub bidder: u32,
+    pub t: f32,
+}
+
+pub struct Npc {
+    pub id: u32,
+    pub key: String,
+    pub name: String,
+    pub role: String,
+    pub zone: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub struct ZoneNode {
+    pub id: u32,
+    pub zone: u32,
+    pub ty: u8,
+    pub x: i32,
+    pub y: i32,
+    pub uses: u32,
+    pub respawn_t: f32,
+}
+
+pub struct WorldBoss {
+    pub t: f32,
+    pub active: bool,
+    pub announced: bool,
+}
+
+// ---------------------------------------------------------------------------
+// WorldSim
+// ---------------------------------------------------------------------------
+pub struct WorldSim {
+    pub seed: u32,
+    pub world_name: String,
+    pub tick: u64,
+    pub t: f32,
+    pub rng: Rng,
+    pub zones: Vec<Map>,
+    pub nodes: Vec<ZoneNode>,
+    pub players: Vec<Player>,
+    pub monsters: Vec<Monster>,
+    pub projs: Vec<Proj>,
+    pub ground: Vec<GroundItem>,
+    pub buildings: Vec<Building>,
+    pub npcs: Vec<Npc>,
+    pub auction: Vec<Listing>,
+    pub merchant: Vec<Listing>,
+    pub quests: Vec<Quest>,
+    pub wb: WorldBoss,
+    pub events: Vec<SimEvent>,
+    pub next_id: u32,
+    pub level: Option<crate::level::LevelStore>,
+}
+
+impl WorldSim {
+    pub fn new(seed: u32, world_name: &str) -> Self {
+        let mut zones = Vec::with_capacity(ZONE_COUNT);
+        zones.push(gen_overworld(seed));
+        for ent in 0..4u32 {
+            for floor in 0..4u32 {
+                zones.push(gen_dungeon(seed, ent, floor));
+            }
+        }
+        let mut nodes = Vec::new();
+        for (z, map) in zones.iter().enumerate() {
+            for n in gen_nodes(seed, z as u32, map) {
+                nodes.push(ZoneNode {
+                    id: 5000 + (z as u32 * 1000) + n.id,
+                    zone: z as u32,
+                    ty: n.ty,
+                    x: n.x,
+                    y: n.y,
+                    uses: 3 + (n.id % 3),
+                    respawn_t: 0.0,
+                });
+            }
+        }
+
+        let mut sim = WorldSim {
+            seed,
+            world_name: world_name.to_string(),
+            tick: 0,
+            t: 0.0,
+            rng: Rng::new(seed ^ 0x9EED),
+            zones,
+            nodes,
+            players: Vec::new(),
+            monsters: Vec::new(),
+            projs: Vec::new(),
+            ground: Vec::new(),
+            buildings: Vec::new(),
+            npcs: Vec::new(),
+            auction: Vec::new(),
+            merchant: Vec::new(),
+            quests: quest_bank(seed),
+            wb: WorldBoss { t: WORLD_BOSS_INTERVAL, active: false, announced: false },
+            events: Vec::new(),
+            next_id: 1000,
+            level: None,
+        };
+
+        // town NPCs (zone 0)
+        if let Some(town) = sim.zones[0].town.as_ref() {
+            let t = *town;
+            let place = |key: &str, name: &str, role: &str, x: i32, y: i32| Npc {
+                id: 9000 + key.len() as u32 + fnv1a(key) % 900,
+                key: key.to_string(),
+                name: name.to_string(),
+                role: role.to_string(),
+                zone: 0,
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            };
+            sim.npcs.push(place("mira", "Elder Mira", "quest", t.cx - 5, t.cy + 2));
+            sim.npcs.push(place("squire", "Squire Pim", "squire", t.cx + 6, t.cy + 2));
+            sim.npcs.push(place("broker", "Broker Fen", "shop", t.cx - 8, t.cy - 13));
+            sim.npcs.push(place("thane", "Thane the Enchanter", "enchant", t.cx + 14, t.cy - 14));
+            sim.npcs.push(place("guard", "Captain Aldric", "heal", t.castle_gate.0 + 1, t.castle_gate.1 + 1));
+            sim.npcs.push(place("power", "Vex the Power Broker", "power", t.cx + 9, t.cy + 4));
+            sim.npcs.push(place("king", "King Aldric IV", "king", t.throne.0, t.throne.1 + 1));
+        }
+
+        // monsters per zone
+        for z in 0..ZONE_COUNT {
+            sim.populate_zone(z as u32);
+        }
+        // level editor persistence (per-zone delta store)
+        if lf_db::available().is_some() {
+            match crate::level::LevelStore::open(&sim.world_name, "aetheria_levels.sqlite") {
+                Ok(ls) => match ls.load_all(&mut sim) {
+                    Ok(n) => {
+                        if n > 0 {
+                            eprintln!("[level] restored edits for {n} zone(s)");
+                        }
+                        sim.level = Some(ls);
+                    }
+                    Err(e) => eprintln!("[level] load failed: {e}"),
+                },
+                Err(e) => eprintln!("[level] level store unavailable: {e}"),
+            }
+        }
+        sim
+    }
+
+    pub fn save_point(&self) -> (u32, f32, f32) {
+        if let Some(town) = self.zones[0].town.as_ref() {
+            let t = *town;
+            (0, t.save_camp.0 as f32 + 0.5, t.save_camp.1 as f32 + 0.5)
+        } else {
+            (0, 160.0, 112.0)
+        }
+    }
+    /// persist the in-memory zone to the level DB (GM level editor)
+    pub fn save_level_zone(&mut self, zone: u32) -> Result<u32, String> {
+        let ls = self.level.as_ref().ok_or_else(|| "level store unavailable (SQLite missing)".to_string())?;
+        ls.save_zone(&self, zone)
+    }
+
+    /// revert a zone to its generated state (in memory + DB)
+    pub fn reset_level_zone(&mut self, zone: u32) -> Result<(), String> {
+        let ls = self.level.as_ref().ok_or_else(|| "level store unavailable (SQLite missing)".to_string())?;
+        ls.reset_zone(zone)?;
+        self.zones[zone as usize] = crate::level::pristine_zone(self.seed, zone);
+        self.nodes.retain(|n| n.zone != zone);
+        for n in lf_world::gen_nodes(self.seed, zone, &self.zones[zone as usize]) {
+            self.nodes.push(ZoneNode {
+                id: 5000 + zone * 1000 + n.id,
+                zone,
+                ty: n.ty,
+                x: n.x,
+                y: n.y,
+                uses: 3 + (n.id % 3),
+                respawn_t: 0.0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn is_save_camp(&self, zone: u32, x: f32, y: f32) -> bool {
+        if zone != 0 {
+            return false;
+        }
+        if let Some(town) = self.zones[0].town.as_ref() {
+            let t = *town;
+            dist(x, y, t.save_camp.0 as f32 + 0.5, t.save_camp.1 as f32 + 0.5) < 1.8
+        } else {
+            false
+        }
+    }
+
+    pub fn ev(&mut self, e: SimEvent) {
+        self.events.push(e);
+    }
+
+    pub fn drain_events(&mut self) -> Vec<SimEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    // ------------------------------------------------------------------
+    // Lookups
+    // ------------------------------------------------------------------
+    pub fn player(&self, id: u32) -> Option<&Player> {
+        self.players.iter().find(|p| p.id == id)
+    }
+    pub fn player_mut(&mut self, id: u32) -> Option<&mut Player> {
+        self.players.iter_mut().find(|p| p.id == id)
+    }
+    pub fn monster(&self, id: u32) -> Option<&Monster> {
+        self.monsters.iter().find(|m| m.id == id)
+    }
+    pub fn find_npc(&self, key: &str) -> Option<&Npc> {
+        self.npcs.iter().find(|n| n.key == key)
+    }
+    pub fn npc_at(&self, zone: u32, x: f32, y: f32, r: f32) -> Option<u32> {
+        self.npcs.iter().find(|n| n.zone == zone && dist(n.x, n.y, x, y) < r).map(|n| n.id)
+    }
+    pub fn node_at(&self, zone: u32, x: f32, y: f32, r: f32) -> Option<u32> {
+        self.nodes.iter().find(|n| n.zone == zone && n.uses > 0 && dist(n.x as f32 + 0.5, n.y as f32 + 0.5, x, y) < r).map(|n| n.id)
+    }
+    pub fn building_at(&self, zone: u32, tx: i32, ty: i32) -> Option<usize> {
+        self.buildings.iter().position(|b| b.zone == zone && b.x == tx && b.y == ty)
+    }
+    pub fn quest(&self, key: &str) -> Option<&Quest> {
+        self.quests.iter().find(|q| q.key == key)
+    }
+    pub fn zone_center(&self, zone: u32) -> (f32, f32) {
+        let m = &self.zones[zone as usize];
+        if zone == 0 {
+            if let Some(t) = m.town.as_ref() {
+                return (t.cx as f32 + 0.5, t.cy as f32 + 0.5);
+            }
+        }
+        (m.w as f32 / 2.0, m.h as f32 / 2.0)
+    }
+
+    /// random open tile in zone (not near town/arena)
+    pub fn random_open_tile(&mut self, zone: u32, r: f32, cx: f32, cy: f32) -> Option<(f32, f32)> {
+        let map = &self.zones[zone as usize];
+        for _ in 0..40 {
+            let tx = self.rng.range(2, (map.w - 2) as u32) as i32;
+            let ty = self.rng.range(2, (map.h - 2) as u32) as i32;
+            if map.solid_at(tx, ty) || map.deco_at(tx, ty) != D_NONE {
+                continue;
+            }
+            if zone == 0 {
+                if let Some(t) = map.town.as_ref() {
+                    let t = *t;
+                    if dist2(tx as f32, ty as f32, t.cx as f32, t.cy as f32) < 400.0 {
+                        continue; // town ring
+                    }
+                    if dist2(tx as f32, ty as f32, t.arena_center.0 as f32, t.arena_center.1 as f32) < (t.arena_r as f32 + 6.0).powi(2) {
+                        continue;
+                    }
+                }
+            }
+            if r > 0.0 && cx > 0.0 && cy > 0.0 {
+                if dist2(tx as f32, ty as f32, cx, cy) > r * r {
+                    continue;
+                }
+            }
+            return Some((tx as f32 + 0.5, ty as f32 + 0.5));
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------
+    // Spawn
+    // ------------------------------------------------------------------
+    pub fn spawn_player(&mut self, name: String, cls: u32, level: u32, tier: u32, from: Option<&CharSave>) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (rz, rx, ry) = self.save_point();
+        let mut p = Player::new(id, name.clone(), cls.min(3), level.max(1).min(50), rx, ry, name.to_lowercase().starts_with("gm_"));
+        p.tier = tier.min(3);
+        if let Some(c) = from {
+            p.level = c.level.max(1).min(50);
+            p.xp = c.xp;
+            p.gold = c.gold;
+            p.respawn = (c.respawn[0] as u32, c.respawn[1], c.respawn[2]);
+            p.inv = crate::save::saves_to_items(&c.inv);
+            let slot = |i: usize| c.eq.get(i).and_then(|o| o.as_ref()).map(|s| crate::save::save_to_item(s.clone()));
+            p.eq = [slot(0), slot(1), slot(2)];
+            p.chest = crate::save::saves_to_items(&c.chest);
+            for (k, s, c2) in &c.quests {
+                p.quests.insert(k.clone(), QuestSlot { status: *s, count: *c2, done_t: 0.0 });
+            }
+            p.gm = c.gm || p.gm;
+            p.tier = c.tier.min(3);
+        }
+        let st = player_stats(p.cls, p.level, &p.eq);
+        p.maxhp = st.maxhp;
+        p.maxmp = st.maxmp;
+        p.hp = st.maxhp;
+        p.mp = st.maxmp;
+        p.atk = st.atk;
+        p.def = st.def;
+        p.crit = st.crit;
+        p.dodge = st.dodge;
+        p.spd = st.spd;
+        p.rge = st.rge;
+        let _ = (rz, rx, ry);
+        self.players.push(p);
+        self.ev(SimEvent::Join { id, name, zone: 0 });
+        id
+    }
+
+    pub fn remove_player(&mut self, id: u32) {
+        if let Some(pos) = self.players.iter().position(|p| p.id == id) {
+            let name = self.players[pos].name.clone();
+            self.ev(SimEvent::Leave { id });
+            self.players.swap_remove(pos);
+            let _ = name;
+        }
+        for m in &mut self.monsters {
+            if m.target == id {
+                m.target = 0;
+            }
+        }
+    }
+
+    pub fn add_action(&mut self, pid: u32, a: Action) {
+        if let Some(p) = self.player_mut(pid) {
+            p.actions.push(a);
+        }
+    }
+
+    /// (re)compute player derived stats after gear/level change
+    pub fn refresh_stats(&mut self, pid: u32) {
+        if let Some(p) = self.player_mut(pid) {
+            let st = player_stats(p.cls, p.level, &p.eq);
+            let ratio = if st.maxhp > 0.0 { p.hp / p.maxhp } else { 1.0 };
+            let mpr = if st.maxmp > 0.0 { p.mp / p.maxmp } else { 1.0 };
+            p.maxhp = st.maxhp;
+            p.maxmp = st.maxmp;
+            p.hp = (st.maxhp * ratio).min(st.maxhp);
+            p.mp = (st.maxmp * mpr).min(st.maxmp);
+            p.atk = st.atk;
+            p.def = st.def;
+            p.crit = st.crit;
+            p.dodge = st.dodge;
+            p.spd = st.spd;
+            p.rge = st.rge;
+        }
+    }
+
+    pub fn give_xp(&mut self, pid: u32, amount: u32) {
+        {
+            let Some(p) = self.player_mut(pid) else { return };
+            let rate = tier_perks(p.tier).xp_rate;
+            p.xp += ((amount as f32) * rate).round() as u32;
+        }
+        loop {
+            let (xp, level) = match self.player(pid) {
+                Some(p) => (p.xp, p.level),
+                None => break,
+            };
+            if level >= 50 || xp < xp_to_next(level) {
+                break;
+            }
+            let need = xp_to_next(level);
+            let nl = level + 1;
+            if let Some(p) = self.player_mut(pid) {
+                p.xp = xp - need;
+                p.level = nl;
+            }
+            self.refresh_stats(pid);
+            if let Some(p) = self.player_mut(pid) {
+                p.hp = p.maxhp;
+                p.mp = p.maxmp;
+            }
+            self.ev(SimEvent::LevelUp { id: pid, level: nl });
+        }
+    }
+
+    pub fn give_item(p: &mut Player, it: &Item) -> bool {
+        let cap = tier_perks(p.tier).inv_size;
+        if p.inv.len() >= cap && p.inv.iter().all(|s| s.key != it.key || s.count >= 99) {
+            return false;
+        }
+        let mut c = it.clone();
+        stack(&mut p.inv, &mut c);
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Monsters
+    // ------------------------------------------------------------------
+    pub fn spawn_monster(&mut self, zone: u32, key: &str, x: f32, y: f32, depth: f32) -> u32 {
+        let md = match lf_rpg::monster(key) {
+            Some(m) => m,
+            None => return 0,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let (hp, atk, def) = if md.boss {
+            (md.hp, md.atk, md.def)
+        } else {
+            monster_scaled(md, depth)
+        };
+        let level = (((md.tier - 1).max(1)) * 8 + 1 + (depth as u32) * 3).min(50);
+        let m = Monster {
+            id,
+            key: md.key.to_string(),
+            zone,
+            x,
+            y,
+            hp,
+            maxhp: hp,
+            atk,
+            def,
+            level,
+            tier: md.tier,
+            size: md.size,
+            ranged: md.ranged,
+            special: md.special,
+            summon_key: md.summon_key.to_string(),
+            boss: md.boss,
+            target: 0,
+            atk_cd: 0.5,
+            special_cd: 5.0,
+            summon_done: false,
+            enraged: false,
+            stunned: 0.0,
+            slowed: 0.0,
+            poison_t: 0.0,
+            poison_dps: 0.0,
+            idle_t: 0.0,
+            respawn_t: 0.0,
+            spawn_x: x,
+            spawn_y: y,
+            wander_x: x,
+            wander_y: y,
+            wander_t: 0.0,
+        };
+        self.monsters.push(m);
+        id
+    }
+
+    fn populate_zone(&mut self, zone: u32) {
+        let depth = if zone == 0 { 0.0 } else { ((zone - 1) % 4) as f32 };
+        let table = spawn_table(zone);
+        for (key, min, max) in table {
+            let span = (*max).max(*min) - *min;
+            let n = *min + if span > 0 { self.rng.range(0, span) } else { 0 };
+            for _ in 0..n {
+                if let Some((x, y)) = self.random_open_tile(zone, 0.0, 0.0, 0.0) {
+                    self.spawn_monster(zone, key, x, y, depth);
+                }
+            }
+        }
+        // dungeon boss on floor 3
+        if zone >= 1 && (zone - 1) % 4 == 3 {
+            let ent = ((zone - 1) / 4) as usize;
+            let (cx, cy) = self.zone_center(zone);
+            self.spawn_monster(zone, DUNGEON_BOSSES[ent % DUNGEON_BOSSES.len()], cx, cy, depth);
+        }
+    }
+
+    /// nearest live monster in zone within radius; max_level 0 = any
+    pub fn find_monster_near(&self, zone: u32, x: f32, y: f32, radius: f32, max_level: u32) -> u32 {
+        let mut best = 0u32;
+        let mut best_d = radius;
+        for m in &self.monsters {
+            if m.zone != zone || m.hp <= 0.0 {
+                continue;
+            }
+            if max_level > 0 && m.level > max_level {
+                continue;
+            }
+            let d = dist(m.x, m.y, x, y);
+            if d <= best_d {
+                best_d = d;
+                best = m.id;
+            }
+        }
+        best
+    }
+
+    // ------------------------------------------------------------------
+    // Zone transitions
+    // ------------------------------------------------------------------
+    pub fn enter_zone(&mut self, pid: u32, target: u32) {
+        if target as usize >= self.zones.len() {
+            return;
+        }
+        let prev = self.player(pid).map(|p| p.zone).unwrap_or(0);
+        if target == prev {
+            return;
+        }
+        let (x, y) = if target == 0 {
+            // leaving a dungeon for overworld: find overworld portal to prev zone
+            let pos = self.zones[0].portals.iter().find(|p| p.target == prev);
+            match pos {
+                Some(p) => (p.x as f32 + 1.5, p.y as f32 + 0.5),
+                None => {
+                    let sp = self.save_point();
+                    (sp.1, sp.2)
+                }
+            }
+        } else {
+            // entering a dungeon: find its portal pointing back to prev zone
+            let map = &self.zones[target as usize];
+            let pos = map.portals.iter().find(|p| p.target == prev);
+            match pos {
+                Some(p) => (p.x as f32 + 0.5, p.y as f32 + 1.5),
+                None => self.zone_center(target),
+            }
+        };
+        if let Some(p) = self.player_mut(pid) {
+            p.zone = target;
+            p.x = x;
+            p.y = y;
+            p.last_pos = (x, y);
+            p.gather_node = 0;
+            p.gather_t = 0.0;
+            p.target = 0;
+        }
+        self.ev(SimEvent::Portal { id: pid, zone: target });
+    }
+
+    /// returns the zone id if a portal is under (x,y) in zone, else None
+    pub fn portal_at(&self, zone: u32, x: f32, y: f32) -> Option<u32> {
+        let map = &self.zones[zone as usize];
+        map.portals.iter().find(|p| dist(p.x as f32 + 0.5, p.y as f32 + 0.5, x, y) < 1.0).map(|p| p.target)
+    }
+
+    // ------------------------------------------------------------------
+    // Main step
+    // ------------------------------------------------------------------
+    pub fn step(&mut self) {
+        self.tick += 1;
+        self.t += DT;
+        self.step_actions();
+        self.step_movement();
+        crate::sim_quest::tick_reach(self);
+        self.step_projectiles();
+        self.step_monsters();
+        self.step_buffs_and_pickup();
+        self.step_nodes();
+        self.step_buildings();
+        self.step_listings();
+        self.step_boss_cycle();
+        self.step_respawns();
+        crate::sim_bot::bot_tick(self);
+        self.step_anticheat();
+    }
+
+    fn step_actions(&mut self) {
+        for i in 0..self.players.len() {
+            let actions = std::mem::take(&mut self.players[i].actions);
+            for a in actions {
+                self.exec_action(i, a);
+            }
+        }
+    }
+
+    /// run `f` with the player at index `i` temporarily moved out of
+    /// `self.players` — the module helpers need a `&mut Player` that does not
+    /// alias `self.players` (borrow checker), so they receive the local.
+    fn with_player<R>(&mut self, i: usize, f: impl FnOnce(&mut Self, &mut Player) -> R) -> R {
+        let mut p = self.players.swap_remove(i);
+        let r = f(self, &mut p);
+        // BUGFIX: swap_remove moved the previous LAST element into slot i.
+        // The old code wrote `p` straight back into slot i, silently
+        // overwriting (killing) that displaced player — with 2+ players the
+        // victim vanished from the sim after the very first tick, so every
+        // client that joined after the first one had no character in world.
+        if i < self.players.len() {
+            std::mem::swap(&mut self.players[i], &mut p); // p back to slot i; displaced into p
+            self.players.push(p); // displaced player to the end (nothing lost)
+        } else {
+            self.players.push(p);
+        }
+        r
+    }
+
+    fn exec_action(&mut self, i: usize, a: Action) {
+        if self.players[i].dead {
+            return;
+        }
+        match a {
+            Action::Attack(t) => self.with_player(i, |sim, p| sim.do_attack(p, t)),
+            Action::Ability(s) => self.with_player(i, |sim, p| sim.do_ability(p, s)),
+            Action::ItemUse(s) => self.with_player(i, |sim, p| sim.do_item_use(p, s)),
+            Action::Interact(id) => self.with_player(i, |sim, p| sim.do_interact(p, id)),
+            Action::Craft(i2) => self.with_player(i, |sim, p| crate::sim_economy::do_craft(sim, p, i2)),
+            Action::Build(k, x, y) => self.with_player(i, |sim, p| crate::sim_economy::do_build(sim, p, k, x, y)),
+            Action::Enchant(s) => self.with_player(i, |sim, p| crate::sim_economy::do_enchant(sim, p, s)),
+            Action::ShopBuy(i2) => self.with_player(i, |sim, p| crate::sim_economy::do_shop_buy(sim, p, i2)),
+            Action::ShopSell(s) => self.with_player(i, |sim, p| crate::sim_economy::do_shop_sell(sim, p, s)),
+            Action::Equip(s) => self.with_player(i, |sim, p| crate::sim_economy::do_equip(sim, p, s)),
+            Action::MoveItem(a2, b2) => self.with_player(i, |sim, p| crate::sim_economy::do_move_item(sim, p, a2, b2)),
+            Action::ChestStore(s) => self.with_player(i, |sim, p| crate::sim_economy::do_chest_store(sim, p, s)),
+            Action::ChestTake(s) => self.with_player(i, |sim, p| crate::sim_economy::do_chest_take(sim, p, s)),
+            Action::TradeReq(pid) => self.with_player(i, |sim, p| crate::sim_economy::do_trade_req(sim, p, pid)),
+            Action::TradeOffer(s, c, g) => self.with_player(i, |sim, p| crate::sim_economy::do_trade_offer(sim, p, s, c, g)),
+            Action::TradeConfirm => self.with_player(i, |sim, p| crate::sim_economy::do_trade_confirm(sim, p)),
+            Action::TradeCancel => self.with_player(i, |sim, p| crate::sim_economy::do_trade_cancel(sim, p)),
+            Action::MerchantList(s, c, pr) => self.with_player(i, |sim, p| crate::sim_economy::do_merchant_list(sim, p, s, c, pr)),
+            Action::MerchantDelist(l) => self.with_player(i, |sim, p| crate::sim_economy::do_merchant_delist(sim, p, l)),
+            Action::AhList(s, c, pr) => self.with_player(i, |sim, p| crate::sim_economy::do_ah_list(sim, p, s, c, pr)),
+            Action::AhBid(l, pr) => self.with_player(i, |sim, p| crate::sim_economy::do_ah_bid(sim, p, l, pr)),
+            Action::AhBuy(l, pr) => self.with_player(i, |sim, p| crate::sim_economy::do_ah_buy(sim, p, l, pr)),
+            Action::AhCancel(l) => self.with_player(i, |sim, p| crate::sim_economy::do_ah_cancel(sim, p, l)),
+            Action::QuestAccept(k) => self.with_player(i, |sim, p| crate::sim_quest::do_accept(sim, p, &k)),
+            Action::QuestAbandon(k) => self.with_player(i, |sim, p| crate::sim_quest::do_abandon(sim, p, &k)),
+            Action::PartyInvite(pid) => self.do_party_invite(i, pid),
+            Action::PartyLeave => {
+                self.players[i].party = 0;
+            }
+            Action::Chat(t) => self.do_chat(i, t),
+            Action::GmSpawn(mode, name, cls, style, level) => {
+                let gm = self.players[i].gm;
+                if gm {
+                    self.with_player(i, |sim, p| crate::sim_bot::gm_spawn_bot(sim, p, mode, &name, cls, style, level));
+                }
+            }
+            Action::GmKick(id) => {
+                let gm = self.players[i].gm;
+                if gm {
+                    self.with_player(i, |sim, p| crate::sim_bot::gm_kick_bot(sim, p, id));
+                }
+            }
+            Action::GmTeleport(x, y) => {
+                let gm = self.players[i].gm;
+                if gm {
+                    let p = &mut self.players[i];
+                    p.x = x as f32 + 0.5;
+                    p.y = y as f32 + 0.5;
+                    p.last_pos = (p.x, p.y);
+                }
+            }
+            Action::SaveReq => {
+                let (zone, x, y, pid) = {
+                    let p = &self.players[i];
+                    (p.zone, p.x, p.y, p.id)
+                };
+                if self.is_save_camp(zone, x, y) {
+                    let p = &mut self.players[i];
+                    p.respawn = (zone, x, y);
+                    self.ev(SimEvent::SaveOk { id: pid });
+                } else {
+                    self.ev(SimEvent::System { text: "You must be at the save camp to save.".into() });
+                }
+            }
+            Action::EditTile(zone, x, y, biome, solid, deco) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_tile(self, gm, zone, x, y, biome, solid, deco);
+            }
+            Action::EditNode(zone, x, y, ty) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_node(self, gm, zone, x, y, ty);
+            }
+            Action::EditCamp(zone, x, y) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_camp(self, gm, zone, x, y);
+            }
+            Action::EditPortal(zone, x, y, target) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_portal(self, gm, zone, x, y, target);
+            }
+            Action::SaveLevel(zone) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_commit(self, gm, zone);
+            }
+            Action::ResetLevel(zone) => {
+                let gm = self.players[i].gm;
+                crate::level::edit_reset(self, gm, zone);
+            }
+        }
+    }
+
+    fn do_chat(&mut self, i: usize, t: String) {
+        let (cd, pid) = {
+            let p = &self.players[i];
+            (p.chat_cd, p.id)
+        };
+        if cd > 0.0 {
+            return;
+        }
+        let t: String = t.chars().take(90).collect::<String>().replace('\0', "");
+        if t.trim().is_empty() {
+            return;
+        }
+        self.players[i].chat_cd = 0.5;
+        self.ev(SimEvent::Chat { from: pid, text: t });
+    }
+
+    fn do_party_invite(&mut self, i: usize, pid: u32) {
+        let a = self.players[i].id;
+        let (an, bn) = match (self.player(a), self.player(pid)) {
+            (Some(a), Some(b)) if a.zone == b.zone && dist(a.x, a.y, b.x, b.y) < 7.0 => {
+                (a.name.clone(), b.name.clone())
+            }
+            _ => {
+                self.ev(SimEvent::System { text: "That player is too far away.".into() });
+                return;
+            }
+        };
+        for id in [a, pid] {
+            if let Some(q) = self.player_mut(id) {
+                q.party = a;
+            }
+        }
+        self.ev(SimEvent::System { text: format!("{} and {} form a party.", an, bn) });
+    }
+
+    // ------------------------------------------------------------------
+    // Movement
+    // ------------------------------------------------------------------
+    fn step_movement(&mut self) {
+        let nplayers = self.players.len();
+        for i in 0..nplayers {
+            let (pid, pz, px, py, do_portal) = {
+                let p = &mut self.players[i];
+            if p.dead {
+                continue;
+            }
+            p.atk_cd -= DT;
+            for cd in p.ab_cd.iter_mut() {
+                *cd = (*cd - DT).max(0.0);
+            }
+            p.combo_t -= DT;
+            if p.combo_t <= 0.0 {
+                p.combo = 0;
+            }
+            p.chat_cd -= DT;
+            p.ac_atk -= DT * 2.0;
+            if p.ac_atk < 0.0 {
+                p.ac_atk = 0.0;
+            }
+            // buff decay
+            for b in p.buffs.iter_mut() {
+                b.t -= DT;
+            }
+            p.buffs.retain(|b| b.t > 0.0);
+            // mp regen
+            p.mp = (p.mp + p.maxmp * 0.012 * DT).min(p.maxmp);
+
+            if p.open_npc != 0 || p.ac_frozen > 0.0 {
+                p.anim = 0;
+                continue;
+            }
+            let dx = p.inp.dx as f32;
+            let dy = p.inp.dy as f32;
+            if dx != 0.0 || dy != 0.0 {
+                let (nx, ny) = normalize(dx, dy);
+                let map = &self.zones[p.zone as usize];
+                let (ox, oy) = (p.x, p.y);
+                let (mx, my) = move_entity(map, p.x, p.y, nx * p.spd * DT, ny * p.spd * DT, PLAYER_R);
+                p.x = mx;
+                p.y = my;
+                p.facing = face_from_vec(mx - ox, my - oy);
+                p.anim = 1;
+                p.anim_t += DT;
+                // cancel gathering if we left the node
+                if p.gather_node != 0 {
+                    let gid = p.gather_node;
+                    let pz = p.zone;
+                    let (gx, gy) = (p.x, p.y);
+                    let still = self.nodes.iter().any(|n| n.id == gid && n.zone == pz && dist(n.x as f32 + 0.5, n.y as f32 + 0.5, gx, gy) < 2.0);
+                    if !still {
+                        p.gather_node = 0;
+                        p.gather_t = 0.0;
+                    }
+                }
+                    (p.id, p.zone, p.x, p.y, true)
+                } else {
+                    if p.anim == 1 {
+                        p.anim = 0;
+                    }
+                    (0, 0, 0.0, 0.0, false)
+                }
+            };
+            if do_portal {
+                if let Some(target) = self.portal_at(pz, px, py) {
+                    if target != pz {
+                        self.enter_zone(pid, target);
+                        return; // player may have moved; next frame continues
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Player combat
+    // ------------------------------------------------------------------
+    fn do_attack(&mut self, p: &mut Player, target: u32) {
+        let (dead, atk_cd, zone, x, y) = (p.dead, p.atk_cd, p.zone, p.x, p.y);
+        if atk_cd > 0.0 || dead {
+            return;
+        }
+        // pick target
+        let mut tid = target;
+        if tid == 0 {
+            tid = self.find_monster_near(zone, x, y, 3.0, 0);
+        }
+        if tid == 0 {
+            return;
+        }
+        let (mx, my, mrge) = match self.monster(tid) {
+            Some(m) => (m.x, m.y, m.size),
+            None => return,
+        };
+        let d = dist(x, y, mx, my);
+        let (pid, cls, rge, combo, combo_t) = (p.id, p.cls, p.rge, p.combo, p.combo_t);
+        let ranged = p.is_ranged();
+        let new_combo = if combo_t > 0.0 && !ranged { (combo + 1).min(2) } else { 0 };
+        let cdef = &COMBOS[new_combo as usize];
+        let (atk, _def, crit, _dodge) = p.stats_eff();
+        p.facing = face_from_vec(mx - x, my - y);
+        p.atk_cd = if ranged { 0.55 } else { 0.45 };
+        p.ac_atk += 1.0;
+        p.anim = 2;
+        p.anim_t = 0.0;
+        p.combo = new_combo;
+        p.combo_t = COMBO_WINDOW;
+        if ranged {
+            let (nx, ny) = normalize(mx - x, my - y);
+            self.projs.push(Proj {
+                x,
+                y,
+                vx: nx * 11.0,
+                vy: ny * 11.0,
+                owner: pid,
+                is_monster: false,
+                atk,
+                mult: cdef.mult,
+                crit,
+                aoe: 0.0,
+                kind: if cls == 1 { 1 } else { 0 },
+                life: 0.85,
+                zone,
+            });
+        } else {
+            if d > rge + 0.6 + mrge * 0.4 {
+                return; // out of range — swing whiffs
+            }
+            self.hit_monster(p, tid, cdef.mult, cdef.knock, cdef.stun, 0, 1);
+        }
+    }
+
+    fn do_ability(&mut self, p: &mut Player, slot: u8) {
+        let slot = slot as usize;
+        if slot >= 3 || p.ab_cd[slot] > 0.0 || p.dead {
+            return;
+        }
+        let def = abilities(p.cls)[slot];
+        if p.mp < def.mp {
+            return;
+        }
+        p.mp -= def.mp;
+        p.ab_cd[slot] = def.cd;
+        p.anim = 3;
+        p.anim_t = 0.0;
+        self.ev(SimEvent::Ability { id: p.id, slot: slot as u8 });
+        let (atk, _d, crit, _dg) = p.stats_eff();
+        let e = def.extra;
+        match def.ty {
+            AbTy::MeleeArc => {
+                for m in self.monsters.clone() {
+                    if m.zone != p.zone || m.hp <= 0.0 {
+                        continue;
+                    }
+                    if dist(m.x, m.y, p.x, p.y) <= def.range + m.size * 0.4 {
+                        self.hit_monster(p, m.id, def.mult, e.knock, e.stun, 0, 2);
+                    }
+                }
+            }
+            AbTy::Proj => {
+                let tid = self.find_monster_near(p.zone, p.x, p.y, def.range, 0);
+                let (dx, dy) = if tid != 0 {
+                    let m = self.monster(tid).unwrap();
+                    normalize(m.x - p.x, m.y - p.y)
+                } else {
+                    let a = p.facing;
+                    ((a).cos(), (a).sin())
+                };
+                self.projs.push(Proj {
+                    x: p.x,
+                    y: p.y,
+                    vx: dx * e.proj_speed.max(10.0),
+                    vy: dy * e.proj_speed.max(10.0),
+                    owner: p.id,
+                    is_monster: false,
+                    atk,
+                    mult: def.mult,
+                    crit,
+                    aoe: e.proj_aoe,
+                    kind: if p.cls == 1 { 1 } else { 0 },
+                    life: def.range / e.proj_speed.max(10.0) + 0.1,
+                    zone: p.zone,
+                });
+            }
+            AbTy::Aoe => {
+                for m in self.monsters.clone() {
+                    if m.zone != p.zone || m.hp <= 0.0 {
+                        continue;
+                    }
+                    if dist(m.x, m.y, p.x, p.y) <= e.aoe_r {
+                        self.hit_monster(p, m.id, def.mult, 0.0, 0.0, 0, 3);
+                        if e.slow_t > 0.0 {
+                            if let Some(mm) = self.monster_mut(m.id) {
+                                mm.slowed = e.slow_t;
+                            }
+                        }
+                    }
+                }
+            }
+            AbTy::AoePoint => {
+                let (tx, ty) = {
+                    let a = p.facing;
+                    (p.x + a.cos() * def.range * 0.6, p.y + a.sin() * def.range * 0.6)
+                };
+                for m in self.monsters.clone() {
+                    if m.zone != p.zone || m.hp <= 0.0 {
+                        continue;
+                    }
+                    if dist(m.x, m.y, tx, ty) <= e.aoe_r {
+                        self.hit_monster(p, m.id, def.mult, 0.5, 0.0, 0, 4);
+                    }
+                }
+            }
+            AbTy::Buff => {
+                p.buffs.push(Buff {
+                    name: def.name.to_string(),
+                    t: e.buff_dur,
+                    atk: e.buff_atk,
+                    def: e.buff_def,
+                    crit: e.buff_crit,
+                    dodge: e.buff_dodge,
+                    poison_t: e.poison_t,
+                    poison_dps: e.poison_dps,
+                });
+                self.ev(SimEvent::Buff { id: p.id, name: def.name.into(), dur: e.buff_dur });
+            }
+            AbTy::Heal => {
+                let h = p.maxhp * e.heal_pct;
+                p.hp = (p.hp + h).min(p.maxhp);
+                self.ev(SimEvent::Heal { id: p.id, amount: h as u32 });
+            }
+            AbTy::Blink => {
+                let a = p.facing;
+                let map = &self.zones[p.zone as usize];
+                let mut nx = p.x + a.cos() * e.dash;
+                let mut ny = p.y + a.sin() * e.dash;
+                if map.solid_at(nx as i32, ny as i32) {
+                    let (wx, wy) = map.nearest_walkable(nx as i32, ny as i32);
+                    (nx, ny) = (wx as f32, wy as f32);
+                }
+                p.x = nx;
+                p.y = ny;
+                p.last_pos = (nx, ny);
+                if e.buff_dodge > 0.0 {
+                    p.buffs.push(Buff { name: def.name.to_string(), t: e.buff_dur, atk: 0.0, def: 0.0, crit: 0.0, dodge: e.buff_dodge, poison_t: 0.0, poison_dps: 0.0 });
+                }
+            }
+        }
+    }
+
+    /// apply a hit from player to monster
+    fn hit_monster(&mut self, p: &Player, mid: u32, mult: f32, knock: f32, stun: f32, kind: u8, _src: u8) {
+        let (mdef, msize) = match self.monster(mid) {
+            Some(m) => (m.def, m.size),
+            None => return,
+        };
+        let (atk, _d, crit, _dg) = p.stats_eff();
+        let mdodge = ((2.0 - msize) * 3.0).max(0.0).min(8.0);
+        let res = calc_damage(atk, mdef, mult, crit, mdodge, &mut self.rng);
+        if res.dodged {
+            return;
+        }
+        let poison = p.buffs.iter().find(|b| b.poison_dps > 0.0).map(|pb| (pb.poison_t, pb.poison_dps));
+        {
+            let Some(mm) = self.monsters.iter_mut().find(|m| m.id == mid) else { return };
+            mm.hp -= res.dmg;
+            if stun > 0.0 {
+                mm.stunned = stun.max(mm.stunned);
+            }
+            if let Some((pt, pd)) = poison {
+                mm.poison_t = pt;
+                mm.poison_dps = pd;
+            }
+            if knock > 0.0 {
+                let (nx, ny) = normalize(mm.x - p.x, mm.y - p.y);
+                let map = &self.zones[mm.zone as usize];
+                let (mx2, my2) = move_entity(map, mm.x, mm.y, nx * knock * 0.6, ny * knock * 0.6, mm.size * 0.4);
+                mm.x = mx2;
+                mm.y = my2;
+            }
+        }
+        self.ev(SimEvent::Damage { src: p.id, dst: mid, amount: res.dmg as u32, crit: res.crit, kind });
+        if self.monster(mid).map(|m| m.hp <= 0.0).unwrap_or(false) {
+            self.kill_monster(mid, p.id);
+        }
+    }
+
+    pub fn monster_mut(&mut self, id: u32) -> Option<&mut Monster> {
+        self.monsters.iter_mut().find(|m| m.id == id)
+    }
+
+    fn kill_monster(&mut self, mid: u32, killer: u32) {
+        let m = match self.monster(mid) {
+            Some(m) => m.clone(),
+            None => return,
+        };
+        let md = match lf_rpg::monster(&m.key) {
+            Some(d) => d,
+            None => return,
+        };
+        self.ev(SimEvent::Kill { mon: mid, key: m.key.clone(), killer, gold: 0, xp: 0 });
+        if m.boss {
+            let name = md.name.to_string();
+            self.ev(SimEvent::Boss { phase: 3, x: m.x, y: m.y, name });
+        }
+        // mark dead
+        if let Some(mm) = self.monster_mut(mid) {
+            mm.hp = 0.0;
+            mm.respawn_t = if m.boss { BOSS_RESPAWN } else { MON_RESPAWN };
+            mm.target = 0;
+        }
+        let (klevel, kparty, ktier) = match self.player(killer) {
+            Some(p) => (p.level, p.party, p.tier),
+            None => return,
+        };
+        // xp (with party share)
+        let depth = if m.zone == 0 { 0.0 } else { ((m.zone - 1) % 4) as f32 };
+        let base_xp = xp_for_kill(md, depth) + (m.level.saturating_sub(klevel)) * 2;
+        self.give_xp(killer, base_xp);
+        if kparty != 0 {
+            let mates: Vec<u32> = self.players.iter()
+                .filter(|q| q.id != killer && q.party == kparty && q.zone == m.zone && !q.dead && dist(q.x, q.y, m.x, m.y) < 15.0)
+                .map(|q| q.id)
+                .collect();
+            for qid in mates {
+                self.give_xp(qid, base_xp / 2);
+            }
+        }
+        // gold (tier gold rate)
+        let gold = ((md.gold.0 + self.rng.range(0, (md.gold.1 - md.gold.0).max(1)) as u32) as f32 * (1.0 + depth * 0.3)) * tier_perks(ktier).gold_rate;
+        if let Some(kp2) = self.player_mut(killer) {
+            kp2.gold += gold.round() as u32;
+        }
+        // drops
+        for d in md.drops {
+            if self.rng.f32() < d.chance {
+                let cnt = d.cnt.0 + self.rng.range(0, (d.cnt.1 - d.cnt.0).max(1)) as u32;
+                let it = if item_def(d.key).slot.is_some() || item_def(d.key).kind == ItemKind::Weapon || item_def(d.key).kind == ItemKind::Armor || item_def(d.key).kind == ItemKind::Trinket {
+                    let rar = roll_rarity(md.tier, &mut self.rng);
+                    rolled_item(d.key, md.tier, rar, &mut self.rng)
+                } else {
+                    let mut it = item(d.key);
+                    it.count = cnt;
+                    it
+                };
+                let it2 = it;
+                let (lname, lrar, lcnt) = (it2.name.clone(), it2.rarity, it2.count);
+                let jx = m.x + (self.rng.f32() - 0.5) * 1.5;
+                let jy = m.y + (self.rng.f32() - 0.5) * 1.5;
+                self.ground.push(GroundItem { x: jx, y: jy, item: it2, zone: m.zone, ttl: GROUND_TTL });
+                self.ev(SimEvent::Loot { x: jx, y: jy, name: lname, rarity: lrar, count: lcnt });
+            }
+        }
+        // quest progress
+        crate::sim_quest::on_kill(self, killer, &m.key);
+    }
+
+    // ------------------------------------------------------------------
+    // Items
+    // ------------------------------------------------------------------
+    fn do_item_use(&mut self, p: &mut Player, slot: u8) {
+        let slot = slot as usize;
+        let it = match p.inv.get(slot) {
+            Some(it) if it.kind == ItemKind::Potion => it,
+            _ => return,
+        };
+        let (heal, mana) = (it.heal, it.mana);
+        let name = it.name.clone();
+        p.hp = (p.hp + heal * p.maxhp).min(p.maxhp);
+        p.mp = (p.mp + mana * p.maxmp).min(p.maxmp);
+        p.inv[slot].count -= 1;
+        if p.inv[slot].count == 0 {
+            p.inv.swap_remove(slot);
+        }
+        self.ev(SimEvent::ItemUse { id: p.id, name });
+        self.ev(SimEvent::Heal { id: p.id, amount: (heal * p.maxhp) as u32 });
+    }
+
+    fn do_interact(&mut self, p: &mut Player, id: u32) {
+        // id 0 = auto: nearest npc, then node, then portal
+        let mut id2 = id;
+        if id2 == 0 {
+            id2 = self.npc_at(p.zone, p.x, p.y, 2.2).unwrap_or_else(|| {
+                self.node_at(p.zone, p.x, p.y, 2.0).unwrap_or(0)
+            });
+            if id2 == 0 {
+                // nearest interactable: npc or node within 2.5
+                if let Some(n) = self.npc_at(p.zone, p.x, p.y, 2.5) {
+                    id2 = n;
+                } else if let Some(n) = self.node_at(p.zone, p.x, p.y, 2.2) {
+                    id2 = n;
+                }
+            }
+        }
+        if id2 == 0 {
+            return;
+        }
+        // NPC?
+        if let Some(n) = self.npcs.iter().find(|n| n.id == id2) {
+            if dist(n.x, n.y, p.x, p.y) > 2.5 {
+                return;
+            }
+            let (nid, nkey) = (n.id, n.key.clone());
+            p.open_npc = nid;
+            crate::sim_quest::on_talk(self, p, &nkey);
+            return;
+        }
+        // node?
+        if let Some(n) = self.nodes.iter().find(|n| n.id == id2) {
+            if n.zone != p.zone || n.uses == 0 {
+                return;
+            }
+            if dist(n.x as f32 + 0.5, n.y as f32 + 0.5, p.x, p.y) > 1.8 {
+                return;
+            }
+            p.gather_node = n.id;
+            p.gather_t = 0.0;
+            p.anim = 5;
+            return;
+        }
+        // building (chest)?
+        if let Some(bi) = self.buildings.iter().position(|b| b.zone == p.zone && dist(b.x as f32 + 0.5, b.y as f32 + 0.5, p.x, p.y) < 1.8) {
+            let kind = self.buildings[bi].kind;
+            let owner = self.buildings[bi].owner;
+            let _ = (kind, owner);
+            return; // chest UI handled client-side via actions
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Projectiles
+    // ------------------------------------------------------------------
+    fn step_projectiles(&mut self) {
+        let projs: Vec<Proj> = self.projs.drain(..).collect();
+        let mut alive = Vec::with_capacity(projs.len());
+        for pr0 in projs {
+            let mut pr = pr0;
+            pr.life -= DT;
+            if pr.life <= 0.0 {
+                continue;
+            }
+            let mut steps = 2;
+            let mut dead = false;
+            while steps > 0 && pr.life > 0.0 && !dead {
+                steps -= 1;
+                let (nx, ny) = normalize(pr.vx, pr.vy);
+                pr.x += nx * pr.vx.abs() * DT / 2.0;
+                pr.y += ny * pr.vy.abs() * DT / 2.0;
+                let map = &self.zones[pr.zone as usize];
+                if map.solid_at(pr.x as i32, pr.y as i32) {
+                    dead = true;
+                    break;
+                }
+                if pr.is_monster {
+                    let (hit_pid, hdef, hdodge) = match self.players.iter().find(|pl| !pl.dead && pl.zone == pr.zone && dist(pl.x, pl.y, pr.x, pr.y) < 0.5 + 0.35) {
+                        Some(pl) => (pl.id, pl.def, pl.dodge),
+                        None => (0, 0.0, 0.0),
+                    };
+                    if hit_pid != 0 {
+                        // hit player
+                        let res = calc_damage(pr.atk, hdef, pr.mult, pr.crit, hdodge, &mut self.rng);
+                        if !res.dodged {
+                            if let Some(p2) = self.player_mut(hit_pid) {
+                                p2.hp -= res.dmg;
+                            }
+                            self.ev(SimEvent::Damage { src: pr.owner, dst: hit_pid, amount: res.dmg as u32, crit: res.crit, kind: 4 });
+                            if self.player(hit_pid).map(|p2| p2.hp <= 0.0).unwrap_or(false) {
+                                self.kill_player(hit_pid, pr.owner);
+                            }
+                        }
+                        dead = true;
+                    }
+                } else {
+                    let hit_mid = self.monsters.iter().find(|m| m.zone == pr.zone && m.hp > 0.0 && dist(m.x, m.y, pr.x, pr.y) < 0.5 + m.size * 0.5).map(|m| m.id);
+                    if let Some(hid) = hit_mid {
+                        // hit monster — find the owner player for the hook
+                        if let Some(op) = self.player(pr.owner).cloned() {
+                            if pr.aoe > 0.0 {
+                                let targets: Vec<u32> = self.monsters.iter().filter(|m2| m2.zone == pr.zone && m2.hp > 0.0 && dist(m2.x, m2.y, pr.x, pr.y) <= pr.aoe).map(|m2| m2.id).collect();
+                                for tid in targets {
+                                    self.hit_monster(&op, tid, pr.mult, 0.0, 0.0, 0, 5);
+                                }
+                            } else {
+                                self.hit_monster(&op, hid, pr.mult, 0.0, 0.0, 0, 5);
+                            }
+                        }
+                        dead = true;
+                    }
+                }
+            }
+            if !dead {
+                alive.push(pr);
+            }
+        }
+        self.projs = alive;
+    }
+
+    fn kill_player(&mut self, pid: u32, killer: u32) {
+        if let Some(p) = self.player_mut(pid) {
+            if p.dead {
+                return;
+            }
+            p.dead = true;
+            p.respawn_t = tier_perks(p.tier).respawn;
+            p.open_npc = 0;
+            p.trade = None;
+            self.ev(SimEvent::Death { id: pid });
+        }
+        let _ = killer;
+    }
+
+    // ------------------------------------------------------------------
+    // Monsters
+    // ------------------------------------------------------------------
+    fn step_monsters(&mut self) {
+        // which zones need updates: any with players, or active boss, or bots
+        let mut zone_active = [false; ZONE_COUNT];
+        for p in &self.players {
+            zone_active[p.zone as usize] = true;
+        }
+        for m in &self.monsters {
+            if m.boss && m.hp > 0.0 {
+                zone_active[m.zone as usize] = true;
+            }
+        }
+        for z in 0..ZONE_COUNT {
+            if !zone_active[z] {
+                continue;
+            }
+            self.step_monsters_zone(z as u32);
+        }
+    }
+
+    fn step_monsters_zone(&mut self, zone: u32) {
+        for mid in self.monsters.iter().filter(|m| m.zone == zone && m.hp > 0.0).map(|m| m.id).collect::<Vec<u32>>() {
+            let m0 = match self.monster(mid) {
+                Some(m) => m.clone(),
+                None => continue,
+            };
+            // poison tick
+            if m0.poison_t > 0.0 {
+                let dmg = m0.poison_dps * DT;
+                if let Some(mm) = self.monster_mut(mid) {
+                    mm.poison_t -= DT;
+                    mm.hp -= dmg;
+                }
+                if let Some(mm) = self.monster(mid) {
+                    if mm.hp <= 0.0 {
+                        // poison kill: credit the last hitter if we have one
+                        let killer = mm.target;
+                        self.kill_monster(mid, killer);
+                        continue;
+                    }
+                }
+            }
+            let m = match self.monster(mid) {
+                Some(m) => m.clone(),
+                None => continue,
+            };
+            let md = match lf_rpg::monster(&m.key) {
+                Some(d) => d,
+                None => continue,
+            };
+            if m.stunned > 0.0 {
+                if let Some(mm) = self.monster_mut(mid) {
+                    mm.stunned -= DT;
+                }
+                continue;
+            }
+            // (slowed/stunned timers decay at end of loop)
+            // ---- acquire target
+            let mut target = m.target;
+            if target == 0 || self.player(target).map(|p| p.dead || p.zone != zone).unwrap_or(true) {
+                target = 0;
+                // aggro nearest
+                let mut bd = md.aggro;
+                for p in &self.players {
+                    if p.dead || p.zone != zone {
+                        continue;
+                    }
+                    let d = dist(p.x, p.y, m.x, m.y);
+                    if d < bd {
+                        bd = d;
+                        target = p.id;
+                    }
+                }
+            }
+            if let Some(mm) = self.monster_mut(mid) {
+                mm.target = target;
+                if target == 0 {
+                    mm.idle_t += DT;
+                } else {
+                    mm.idle_t = 0.0;
+                }
+            }
+            // ---- act
+            if target != 0 {
+                let ppos = self.player(target).map(|p| (p.x, p.y));
+                if let Some((tx, ty)) = ppos {
+                    let d = dist(tx, ty, m.x, m.y);
+                    let m2 = self.monster(mid).unwrap().clone();
+                    if d <= md.rge + 0.4 + 0.35 && m2.atk_cd <= 0.0 {
+                        self.monster_attack(mid, target);
+                    }
+                    // special handling
+                    self.monster_special(mid, target, d, &m2);
+                    // move toward
+                    let spd_mult = {
+                        let mut s = 1.0;
+                        if m2.slowed > 0.0 {
+                            s *= 0.55;
+                        }
+                        if m2.enraged {
+                            s *= 1.25;
+                        }
+                        s
+                    };
+                    if d > md.rge * 0.8 {
+                        let (nx, ny) = normalize(tx - m.x, ty - m.y);
+                        let map = &self.zones[zone as usize];
+                        let (mx, my) = move_entity(map, m.x, m.y, nx * md.spd * spd_mult * DT, ny * md.spd * spd_mult * DT, m.size * 0.4);
+                        if let Some(mm) = self.monster_mut(mid) {
+                            mm.x = mx;
+                            mm.y = my;
+                        }
+                    }
+                    // leash
+                    if d > md.aggro * 2.2 {
+                        if let Some(mm) = self.monster_mut(mid) {
+                            mm.target = 0;
+                        }
+                    }
+                }
+            } else {
+                // wander
+                let m2 = self.monster(mid).unwrap().clone();
+                let wander_t = m2.wander_t - DT;
+                if wander_t <= 0.0 || dist(m2.x, m2.y, m2.wander_x, m2.wander_y) < 0.6 {
+                    let (wx, wy) = if let Some(w) = self.random_open_tile(zone, 6.0, m2.spawn_x, m2.spawn_y) {
+                        w
+                    } else {
+                        (m2.spawn_x, m2.spawn_y)
+                    };
+                    let wt = 3.0 + self.rng.f32() * 5.0;
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.wander_x = wx;
+                        mm.wander_y = wy;
+                        mm.wander_t = wt;
+                    }
+                } else {
+                    let (nx, ny) = normalize(m2.wander_x - m2.x, m2.wander_y - m2.y);
+                    let map = &self.zones[zone as usize];
+                    let (mx, my) = move_entity(map, m2.x, m2.y, nx * md.spd * 0.5 * DT, ny * md.spd * 0.5 * DT, m2.size * 0.4);
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.x = mx;
+                        mm.y = my;
+                    }
+                }
+                // regen when idle
+                if self.monster(mid).map(|m| m.idle_t > 4.0 && !m.boss).unwrap_or(false) {
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.hp = (mm.hp + mm.maxhp * 0.03 * DT).min(mm.maxhp);
+                    }
+                }
+            }
+            // timer decay (stunned/slowed handled here for all)
+            if let Some(mm) = self.monster_mut(mid) {
+                if mm.slowed > 0.0 {
+                    mm.slowed -= DT;
+                }
+                mm.special_cd -= DT;
+            }
+        }
+    }
+
+    fn monster_attack(&mut self, mid: u32, target: u32) {
+        let m = match self.monster(mid) {
+            Some(m) => m.clone(),
+            None => return,
+        };
+        let md = match lf_rpg::monster(&m.key) {
+            Some(d) => d,
+            None => return,
+        };
+        let atk = m.atk * if m.enraged { 1.5 } else { 1.0 };
+        if md.ranged {
+            let p = match self.player(target) {
+                Some(p) => p.clone(),
+                None => return,
+            };
+            let (nx, ny) = normalize(p.x - m.x, p.y - m.y);
+            self.projs.push(Proj {
+                x: m.x,
+                y: m.y,
+                vx: nx * 9.0,
+                vy: ny * 9.0,
+                owner: mid,
+                is_monster: true,
+                atk,
+                mult: 1.0,
+                crit: 4.0,
+                aoe: 0.0,
+                kind: 3,
+                life: md.rge / 9.0 + 0.2,
+                zone: m.zone,
+            });
+        } else {
+            let res = calc_damage(atk, self.player(target).map(|p| p.def).unwrap_or(0.0), 1.0, 4.0, self.player(target).map(|p| p.dodge).unwrap_or(0.0), &mut self.rng);
+            if !res.dodged {
+                if let Some(p) = self.player_mut(target) {
+                    p.hp -= res.dmg;
+                }
+                self.ev(SimEvent::Damage { src: mid, dst: target, amount: res.dmg as u32, crit: res.crit, kind: 0 });
+                if md.special == SpecialKind::Drain {
+                    let heal = res.dmg * 0.4;
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.hp = (mm.hp + heal).min(mm.maxhp);
+                    }
+                }
+                if self.player(target).map(|p| p.hp <= 0.0).unwrap_or(false) {
+                    self.kill_player(target, mid);
+                }
+            }
+        }
+        if let Some(mm) = self.monster_mut(mid) {
+            mm.atk_cd = 1.0 + m.size * 0.2;
+        }
+    }
+
+    fn monster_special(&mut self, mid: u32, target: u32, d: f32, m2: &Monster) {
+        let md = match lf_rpg::monster(&m2.key) {
+            Some(d) => d,
+            None => return,
+        };
+        if md.special == SpecialKind::None || md.special == SpecialKind::Bolt || md.special == SpecialKind::Drain {
+            // enrage (non-boss)
+            if md.special == SpecialKind::Enrage && !m2.enraged && m2.hp < m2.maxhp * 0.35 {
+                if let Some(mm) = self.monster_mut(mid) {
+                    mm.enraged = true;
+                }
+            }
+            return;
+        }
+        // enrage thresholds
+        let enrage_at = match md.special {
+            SpecialKind::Enrage | SpecialKind::EnrageSummon => 0.35,
+            _ => 0.0,
+        };
+        if enrage_at > 0.0 && !m2.enraged && m2.hp < m2.maxhp * enrage_at {
+            if let Some(mm) = self.monster_mut(mid) {
+                mm.enraged = true;
+            }
+            if m2.boss {
+                self.ev(SimEvent::Boss { phase: 2, x: m2.x, y: m2.y, name: md.name.to_string() });
+            }
+        }
+        // summons
+        let summon_at = match md.special {
+            SpecialKind::Summon => 0.5,
+            SpecialKind::EnrageSummon => 0.35,
+            _ => 0.0,
+        };
+        if summon_at > 0.0 && !m2.summon_done && m2.hp < m2.maxhp * summon_at && !md.summon_key.is_empty() {
+            if let Some(mm) = self.monster_mut(mid) {
+                mm.summon_done = true;
+            }
+            for _ in 0..2 {
+                let ang = self.rng.f32() * TAU();
+                let sx = m2.x + ang.cos() * 2.0;
+                let sy = m2.y + ang.sin() * 2.0;
+                if !self.zones[m2.zone as usize].solid_at(sx as i32, sy as i32) {
+                    let depth = if m2.zone == 0 { 0.0 } else { ((m2.zone - 1) % 4) as f32 };
+                    self.spawn_monster(m2.zone, md.summon_key, sx, sy, depth);
+                }
+            }
+            return;
+        }
+        // timed specials
+        if m2.special_cd > 0.0 {
+            return;
+        }
+        match md.special {
+            SpecialKind::Charge => {
+                if (3.0..=9.0).contains(&d) {
+                    let p = match self.player(target) {
+                        Some(p) => p.clone(),
+                        None => return,
+                    };
+                    let (nx, ny) = normalize(p.x - m2.x, p.y - m2.y);
+                    let map = &self.zones[m2.zone as usize];
+                    let (mx, my) = move_entity(map, m2.x, m2.y, nx * 3.5, ny * 3.5, m2.size * 0.4);
+                    let atk = m2.atk * 1.6;
+                    let res = calc_damage(atk, p.def, 1.0, 5.0, p.dodge, &mut self.rng);
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.x = mx;
+                        mm.y = my;
+                        mm.special_cd = 8.0;
+                    }
+                    if !res.dodged {
+                        if let Some(p2) = self.player_mut(target) {
+                            p2.hp -= res.dmg;
+                        }
+                        self.ev(SimEvent::Damage { src: mid, dst: target, amount: res.dmg as u32, crit: res.crit, kind: 6 });
+                        if self.player(target).map(|p2| p2.hp <= 0.0).unwrap_or(false) {
+                            self.kill_player(target, mid);
+                        }
+                    }
+                }
+            }
+            SpecialKind::Breath => {
+                if d <= 5.0 {
+                    let ang = face_from_vec(self.player(target).map(|p| p.x - m2.x).unwrap_or(0.0), self.player(target).map(|p| p.y - m2.y).unwrap_or(0.0));
+                    let hit: Vec<u32> = self.players.iter().filter(|p| {
+                        !p.dead && p.zone == m2.zone && dist(p.x, p.y, m2.x, m2.y) <= 5.0 && {
+                            let a2 = face_from_vec(p.x - m2.x, p.y - m2.y);
+                            let da = (a2 - ang).abs();
+                            let da = if da > std::f32::consts::PI { TAU() - da } else { da };
+                            da < std::f32::consts::FRAC_PI_3
+                        }
+                    }).map(|p| p.id).collect();
+                    for pid2 in hit {
+                        let (def2, dodge2) = self.player(pid2).map(|p| (p.def, p.dodge)).unwrap_or((0.0, 0.0));
+                        let res = calc_damage(m2.atk * 1.2, def2, 1.0, 5.0, dodge2, &mut self.rng);
+                        if res.dodged {
+                            continue;
+                        }
+                        if let Some(p2) = self.player_mut(pid2) {
+                            p2.hp -= res.dmg;
+                        }
+                        self.ev(SimEvent::Damage { src: mid, dst: pid2, amount: res.dmg as u32, crit: res.crit, kind: 7 });
+                        if self.player(pid2).map(|p| p.hp <= 0.0).unwrap_or(false) {
+                            self.kill_player(pid2, mid);
+                        }
+                    }
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.special_cd = 6.0;
+                    }
+                }
+            }
+            SpecialKind::Slam => {
+                if d <= 3.0 {
+                    let hit: Vec<u32> = self.players.iter().filter(|p| !p.dead && p.zone == m2.zone && dist(p.x, p.y, m2.x, m2.y) <= 2.6).map(|p| p.id).collect();
+                    for pid2 in hit {
+                        let (def2, dodge2) = self.player(pid2).map(|p| (p.def, p.dodge)).unwrap_or((0.0, 0.0));
+                        let res = calc_damage(m2.atk * 1.4, def2, 1.0, 5.0, dodge2, &mut self.rng);
+                        if res.dodged {
+                            continue;
+                        }
+                        if let Some(p2) = self.player_mut(pid2) {
+                            p2.hp -= res.dmg;
+                        }
+                        self.ev(SimEvent::Damage { src: mid, dst: pid2, amount: res.dmg as u32, crit: res.crit, kind: 8 });
+                        if self.player(pid2).map(|p| p.hp <= 0.0).unwrap_or(false) {
+                            self.kill_player(pid2, mid);
+                        }
+                    }
+                    if let Some(mm) = self.monster_mut(mid) {
+                        mm.special_cd = 7.0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Buffs / pickup / gathering
+    // ------------------------------------------------------------------
+    fn step_buffs_and_pickup(&mut self) {
+        // monster poison visuals already handled; player respawn
+        let mut respawned: Vec<u32> = Vec::new();
+        for p in self.players.iter_mut() {
+            if p.dead {
+                p.respawn_t -= DT;
+                if p.respawn_t <= 0.0 {
+                    let (z, x, y) = p.respawn;
+                    p.dead = false;
+                    p.zone = z;
+                    p.x = x;
+                    p.y = y;
+                    p.last_pos = (x, y);
+                    p.hp = p.maxhp;
+                    p.mp = p.maxmp;
+                    p.target = 0;
+                    respawned.push(p.id);
+                }
+            }
+        }
+        for id in respawned {
+            self.ev(SimEvent::Respawn { id });
+        }
+        // gather progress + pickup
+        for id in self.players.iter().map(|p| p.id).collect::<Vec<u32>>() {
+            self.tick_gather_and_pickup(id);
+        }
+        // ground ttl
+        self.ground.retain_mut(|g| {
+            g.ttl -= DT;
+            g.ttl > 0.0
+        });
+    }
+
+    /// gather progress + walk-over pickup for one player (id-based so borrows stay disjoint)
+    fn tick_gather_and_pickup(&mut self, pid: u32) {
+        let i = match self.players.iter().position(|p| p.id == pid) {
+            Some(i) => i,
+            None => return,
+        };
+        self.with_player(i, |sim, p| {
+            if p.gather_node != 0 && !p.dead {
+                let nid = p.gather_node;
+                let nd = sim.nodes.iter().find(|n| n.id == nid).map(|n| (n.id, n.zone, n.x, n.y, n.uses, n.ty));
+                if let Some((nid2, nzone, nx, ny, nuses, nty)) = nd {
+                    if nzone == p.zone && nuses > 0 && dist(nx as f32 + 0.5, ny as f32 + 0.5, p.x, p.y) < 2.0 {
+                        p.gather_t += DT / 1.2;
+                        if p.gather_t >= 1.0 {
+                            p.gather_t = 0.0;
+                            let key = node_key(nty);
+                            let name = item_def(key).name.to_string();
+                            let mut depleted = false;
+                            let mut got = 0u32;
+                            if let Some(nn) = sim.nodes.iter_mut().find(|n| n.id == nid2) {
+                                nn.uses -= 1;
+                                got = 1 + sim.rng.range(0, 2);
+                                if nn.uses == 0 {
+                                    nn.respawn_t = 60.0;
+                                    depleted = true;
+                                }
+                            }
+                            for _ in 0..got {
+                                let it = item(key);
+                                if WorldSim::give_item(p, &it) {
+                                    crate::sim_quest::on_pickup(sim, p.id, key);
+                                }
+                            }
+                            if depleted {
+                                sim.ev(SimEvent::NodeDepleted { x: nx, y: ny, zone: nzone });
+                            }
+                            sim.ev(SimEvent::Gather { x: nx, y: ny, pct: 100, name, done: true });
+                        } else {
+                            let pct = (p.gather_t * 100.0) as u8;
+                            sim.ev(SimEvent::Gather { x: nx, y: ny, pct, name: item_def(node_key(nty)).name.to_string(), done: false });
+                        }
+                    } else {
+                        p.gather_node = 0;
+                        p.gather_t = 0.0;
+                    }
+                }
+            }
+            // walk-over pickup
+            if !p.dead && p.inv.len() < tier_perks(p.tier).inv_size {
+                let pr = tier_perks(p.tier).pickup_r;
+                let mut take: Vec<usize> = Vec::new();
+                for (gi, g) in sim.ground.iter().enumerate() {
+                    if g.zone == p.zone && dist(g.x, g.y, p.x, p.y) < pr {
+                        take.push(gi);
+                    }
+                }
+                for gi in take.into_iter().rev() {
+                    let g = sim.ground.remove(gi);
+                    let (gname, gcount, grarity, gkey) = (g.item.name.clone(), g.item.count, g.item.rarity, g.item.key.clone());
+                    if WorldSim::give_item(p, &g.item) {
+                        sim.ev(SimEvent::Pickup { id: p.id, name: gname, count: gcount, rarity: grarity });
+                        crate::sim_quest::on_pickup(sim, p.id, &gkey);
+                    } else {
+                        sim.ground.insert(gi, g); // inv full — leave it
+                    }
+                }
+            }
+        });
+    }
+
+    fn step_nodes(&mut self) {
+        let mut respawn: Vec<(i32, i32, u32)> = Vec::new();
+        for n in self.nodes.iter_mut() {
+            if n.uses == 0 && n.respawn_t > 0.0 {
+                n.respawn_t -= DT;
+                if n.respawn_t <= 0.0 {
+                    respawn.push((n.x, n.y, n.zone));
+                }
+            }
+        }
+        for (x, y, z) in respawn {
+            if let Some(nn) = self.nodes.iter_mut().find(|n| n.x == x && n.y == y && n.zone == z) {
+                nn.uses = 3 + self.rng.range(0, 3);
+            }
+            self.ev(SimEvent::NodeRespawn { x, y, zone: z });
+        }
+    }
+
+    fn step_buildings(&mut self) {
+        let mut i = 0;
+        while i < self.buildings.len() {
+            let b = self.buildings[i].clone();
+            if b.ttl > 0.0 {
+                if let Some(bb) = self.buildings.get_mut(i) {
+                    bb.ttl -= DT;
+                }
+                if self.buildings[i].ttl <= 0.0 {
+                    self.unbuild(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn unbuild(&mut self, i: usize) {
+        let b = self.buildings[i].clone();
+        if b.solid {
+            if let Some(ix) = self.zones[b.zone as usize].idx(b.x, b.y) {
+                let solid = &mut self.zones[b.zone as usize].solid;
+                solid[ix] = 0;
+            }
+        }
+        self.buildings.swap_remove(i);
+        self.ev(SimEvent::BuildBreak { x: b.x, y: b.y });
+    }
+
+    fn step_listings(&mut self) {
+        let mut i = 0;
+        while i < self.auction.len() {
+            self.auction[i].t -= DT;
+            if self.auction[i].t <= 0.0 {
+                let l = self.auction[i].clone();
+                if l.bidder != 0 && l.bid > 0 {
+                    // sell to highest bidder
+                    let fee = ah_fee(l.bid);
+                    if let Some(o) = self.player_mut(l.owner) {
+                        o.gold += l.bid - fee;
+                    }
+                    if let Some(b) = self.player_mut(l.bidder) {
+                        b.gold -= l.bid;
+                        Self::give_item(b, &l.item);
+                    }
+                    self.ev(SimEvent::AhSold { owner: l.owner, name: l.item.name.clone(), count: l.item.count, price: l.bid });
+                } else {
+                    // return to owner
+                    if let Some(o) = self.player_mut(l.owner) {
+                        Self::give_item(o, &l.item);
+                    }
+                }
+                self.auction.swap_remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.merchant.len() {
+            self.merchant[i].t -= DT;
+            if self.merchant[i].t <= 0.0 {
+                let l = self.merchant[i].clone();
+                if let Some(o) = self.player_mut(l.owner) {
+                    Self::give_item(o, &l.item);
+                }
+                self.merchant.swap_remove(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn step_boss_cycle(&mut self) {
+        if self.wb.active {
+            // boss alive?
+            let alive = self.monsters.iter().any(|m| m.key == WORLD_BOSS && m.hp > 0.0);
+            if !alive {
+                self.wb.active = false;
+                self.wb.announced = false;
+                self.wb.t = WORLD_BOSS_INTERVAL;
+            }
+            return;
+        }
+        self.wb.t -= DT;
+        let arena = self.zones[0].town.as_ref().map(|t| (t.arena_center.0 as f32 + 0.5, t.arena_center.1 as f32 + 0.5)).unwrap_or((240.0, 40.0));
+        if !self.wb.announced && self.wb.t <= WORLD_BOSS_ANNOUNCE {
+            self.wb.announced = true;
+            self.ev(SimEvent::Boss { phase: 0, x: arena.0, y: arena.1, name: "ZARTHUL THE UNDYING".into() });
+        }
+        if self.wb.t <= 0.0 {
+            self.spawn_monster(0, WORLD_BOSS, arena.0, arena.1, 2.0);
+            self.wb.active = true;
+            self.ev(SimEvent::Boss { phase: 1, x: arena.0, y: arena.1, name: "ZARTHUL THE UNDYING".into() });
+        }
+    }
+
+    fn step_respawns(&mut self) {
+        for m in self.monsters.iter_mut() {
+            if m.hp <= 0.0 && m.respawn_t > 0.0 {
+                m.respawn_t -= DT;
+                if m.respawn_t <= 0.0 {
+                    m.hp = m.maxhp;
+                    m.x = m.spawn_x;
+                    m.y = m.spawn_y;
+                    m.target = 0;
+                    m.enraged = false;
+                    m.summon_done = false;
+                    m.stunned = 0.0;
+                    m.slowed = 0.0;
+                    m.poison_t = 0.0;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Anti-cheat
+    // ------------------------------------------------------------------
+    fn step_anticheat(&mut self) {
+        let nplayers = self.players.len();
+        for i in 0..nplayers {
+            let (pid, warn_move, warn_atk) = {
+                let p = &mut self.players[i];
+                if p.ac_banned || p.gm {
+                    continue;
+                }
+                // speed check
+                let moved = dist(p.last_pos.0, p.last_pos.1, p.x, p.y);
+                p.last_pos = (p.x, p.y);
+                let max_move = p.spd / SIM_HZ as f32 * 1.9 + 0.02;
+                let mut wm = false;
+                let mut wa = false;
+                if !p.dead && moved > max_move {
+                    p.ac_viol += 1.0;
+                    if p.ac_viol > 4.0 {
+                        wm = true;
+                        p.ac_viol = 0.0;
+                    }
+                } else {
+                    p.ac_viol = (p.ac_viol - DT).max(0.0);
+                }
+                // attack rate
+                if p.ac_atk > 9.0 {
+                    wa = true;
+                    p.ac_atk = 0.0;
+                }
+                // freeze countdown handled in movement
+                if p.ac_frozen > 0.0 {
+                    p.ac_frozen -= DT;
+                    if p.ac_frozen <= 0.0 {
+                        let (z, x, y) = p.respawn;
+                        p.zone = z;
+                        p.x = x;
+                        p.y = y;
+                        p.last_pos = (x, y);
+                    }
+                }
+                (p.id, wm, wa)
+            };
+            if warn_move {
+                self.warn_player(pid, "Suspicious movement detected.", 1);
+            }
+            if warn_atk {
+                self.warn_player(pid, "Attack rate exceeds human limits.", 1);
+            }
+        }
+    }
+
+    fn warn_player(&mut self, pid: u32, text: &str, n: u32) {
+        let (warns, name) = match self.player(pid) {
+            Some(p) => (p.ac_warn + n, p.name.clone()),
+            None => return,
+        };
+        self.ev(SimEvent::Warn { id: pid, text: format!("[AC] {} (warning {})", text, warns) });
+        if let Some(p2) = self.player_mut(pid) {
+            p2.ac_warn = warns;
+            if warns >= 3 && warns < 6 {
+                p2.ac_frozen = 30.0;
+            }
+            if warns >= 6 {
+                p2.ac_banned = true;
+            }
+        }
+        if warns >= 3 && warns < 6 {
+            self.ev(SimEvent::System { text: format!("{} frozen for 30s (anti-cheat).", name) });
+        }
+        if warns >= 6 {
+            self.ev(SimEvent::System { text: format!("{} BANNED for anti-cheat violations.", name) });
+        }
+    }
+
+    /// snapshot of a player for saving
+    pub fn char_snapshot(&self, pid: u32) -> Option<CharSave> {
+        self.player(pid).map(crate::save::player_to_save)
+    }
+
+    pub fn is_gm(&self, pid: u32) -> bool {
+        self.player(pid).map(|p| p.gm).unwrap_or(false)
+    }
+}
+
+fn TAU() -> f32 {
+    std::f32::consts::PI * 2.0
+}
+
+// ---------------------------------------------------------------------------
+// Premium account tiers — extra rates & perks
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug)]
+pub struct TierPerks {
+    pub name: &'static str,
+    pub xp_rate: f32,      // xp gained multiplier
+    pub gold_rate: f32,    // gold gained multiplier
+    pub inv_size: usize,   // inventory slots
+    pub merchant_max: usize, // player-shop listings
+    pub ah_fee_disc: f32,  // auction fee discount (0..1)
+    pub pickup_r: f32,     // auto-pickup radius (tiles)
+    pub respawn: f32,      // respawn delay (s)
+    pub quest_cap: usize,  // simultaneous active quests
+    pub power_disc: f32,   // power-up store discount (0..1)
+    pub gather_bonus: f32, // extra gather yield chance
+}
+
+pub fn tier_perks(tier: u32) -> TierPerks {
+    match tier.min(3) {
+        0 => TierPerks { name: "Free", xp_rate: 1.0, gold_rate: 1.0, inv_size: INV_SIZE, merchant_max: MERCHANT_MAX_LISTINGS, ah_fee_disc: 0.0, pickup_r: 0.55, respawn: 5.0, quest_cap: QUEST_CAP, power_disc: 0.0, gather_bonus: 0.0 },
+        1 => TierPerks { name: "Gold", xp_rate: 1.25, gold_rate: 1.5, inv_size: 24, merchant_max: 12, ah_fee_disc: 0.25, pickup_r: 0.85, respawn: 3.0, quest_cap: QUEST_CAP + 2, power_disc: 0.10, gather_bonus: 0.25 },
+        2 => TierPerks { name: "Platinum", xp_rate: 1.5, gold_rate: 2.0, inv_size: 28, merchant_max: 16, ah_fee_disc: 0.5, pickup_r: 1.15, respawn: 2.0, quest_cap: QUEST_CAP + 4, power_disc: 0.20, gather_bonus: 0.5 },
+        _ => TierPerks { name: "Diamond", xp_rate: 2.0, gold_rate: 3.0, inv_size: 32, merchant_max: 24, ah_fee_disc: 0.75, pickup_r: 1.5, respawn: 1.0, quest_cap: QUEST_CAP + 8, power_disc: 0.30, gather_bonus: 1.0 },
+    }
+}
+
+/// premium tier price in gold (demo "cash" — real-money hook lives in the server)
+pub fn tier_price(tier: u32) -> u32 {
+    match tier.min(3) {
+        0 => 0,
+        1 => 500,
+        2 => 1500,
+        _ => 4000,
+    }
+}
+
+pub fn node_key(ty: u8) -> &'static str {
+    match ty {
+        N_WOOD => "wood",
+        N_STONE => "stone",
+        N_IRON => "iron",
+        N_HERB => "herb",
+        N_SLIME => "slime_gel",
+        N_GEM => "gem",
+        _ => "wood",
+    }
+}

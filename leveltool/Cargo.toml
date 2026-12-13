@@ -1,0 +1,13 @@
+[package]
+name = "leveltool"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "leveltool"
+path = "src/main.rs"
+
+[dependencies]
+lf-game = { path = "../game" }
+lf-world = { path = "../crates/lf-world" }
+lf-db = { path = "../crates/lf-db" }

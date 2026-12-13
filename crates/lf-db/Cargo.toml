@@ -1,0 +1,10 @@
+[package]
+name = "lf-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Std-only SQLite bridge: dynamic-load sqlite3.dll, C API via function pointers. No crates."
+
+[lib]
+name = "lf_db"
+path = "src/lib.rs"
