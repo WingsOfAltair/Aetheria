@@ -342,7 +342,11 @@ pub extern "C" fn a_net_out_len() -> u32 {
 /// 1 if the client was kicked (a_status gives the reason).
 #[no_mangle]
 pub extern "C" fn a_kicked() -> u32 {
-    unsafe { !app().status.is_empty() as u32 }
+    // The kick reason itself — not a.status, the status-div mirror a_frame
+    // keeps. onclose can fire in the same task-queue turn as the kick's
+    // onmessage, before any a_frame has run, so a stale mirror let a kicked
+    // client schedule a reconnect while the kick screen was already up.
+    unsafe { !app().client.kicked.is_empty() as u32 }
 }
 
 /// UTF-8 kick/status string (read a_status_len() bytes).

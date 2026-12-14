@@ -150,6 +150,11 @@ impl World {
     /// (or create) the account, and reply M_AUTH_RESULT. On success the slot
     /// is bound to the account: every later M_CREA_SEL lists only that
     /// account's characters and every join claims unowned characters for it.
+    /// The binding stores the account's OWN spelling of the username (the
+    /// stored row's name), never whatever casing the client typed: a NOCASE
+    /// lookup resolves "ALICE" to the row "alice", and the owner column
+    /// stores that same spelling, so list_for_owner matches no matter how
+    /// the username was typed at sign-in.
     fn auth(&mut self, slot: u32, register: bool, p: &[u8]) {
         let mut r = R::new(p);
         let _sub = r.u8();
@@ -180,11 +185,11 @@ impl World {
                 } else if s.find_account(&user).is_some() {
                     code = AUTH_TAKEN;
                     msg = "that username is taken";
-                } else if s.create_account(&user, pass.as_bytes()).is_some() {
+                } else if let Some(acc) = s.create_account(&user, pass.as_bytes()) {
                     ok = true;
                     code = AUTH_OK;
                     msg = "account created";
-                    sign_in = Some(user.clone());
+                    sign_in = Some(acc.name);
                 } else {
                     code = AUTH_NO_DB;
                     msg = "could not create the account";
@@ -200,7 +205,7 @@ impl World {
                             ok = true;
                             code = AUTH_OK;
                             msg = "signed in";
-                            sign_in = Some(user.clone());
+                            sign_in = Some(acc.name);
                         } else {
                             code = AUTH_BAD_PASSWORD;
                             msg = "wrong password";
@@ -1136,5 +1141,305 @@ fn main() {
         slots += 1;
         let wr = web_root.clone();
         thread::spawn(move || client_loop(stream, w, itx, slot, wr));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the saved-character list is scoped to the signed-in account
+// ---------------------------------------------------------------------------
+// M_CREA_LIST must only ever contain the characters of the account bound to
+// the requesting slot. These drive World::handle() directly — the same entry
+// point world_loop dispatches — against a throwaway SQLite database, with one
+// mpsc channel collecting every frame the server sends so the wire replies
+// decode exactly like a client sees them.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lf_game::save::CharSave;
+    use std::sync::mpsc;
+
+    struct Harness {
+        world: World,
+        rx: mpsc::Receiver<WMsg>,
+    }
+
+    impl Harness {
+        /// A World on a throwaway database, slots 1..=6 pre-registered as
+        /// senders into one shared channel (every frame lands in order).
+        fn new(tag: &str) -> Harness {
+            let sim = WorldSim::new(0xA353, "Aetheria");
+            let path = std::env::temp_dir().join(format!("aetheria_scope_{tag}.sqlite"));
+            let _ = std::fs::remove_file(&path);
+            let saves = SaveSystem::open(&sim.world_name, path.to_str().unwrap()).ok();
+            let (tx, rx) = mpsc::channel::<WMsg>();
+            let mut world = World {
+                sim,
+                saves,
+                world_version: 0,
+                clients: HashMap::new(),
+                slot_zone: HashMap::new(),
+                slot_account: HashMap::new(),
+                tick_n: 0,
+            };
+            for slot in [1u32, 2, 3, 4, 5, 6] {
+                world.clients.insert(slot, tx.clone());
+            }
+            Harness { world, rx }
+        }
+
+        fn send(&mut self, slot: u32, id: u16, payload: Vec<u8>) {
+            self.world.handle(slot, id, &payload);
+        }
+
+        /// Everything sent since the last drain, as (msg id, frame body).
+        fn drain(&mut self) -> Vec<(u16, Vec<u8>)> {
+            let mut out = Vec::new();
+            while let Ok(m) = self.rx.try_recv() {
+                match m {
+                    WMsg::Frame(f) => {
+                        let id = u16::from_le_bytes([f[0], f[1]]);
+                        let len = u16::from_le_bytes([f[2], f[3]]) as usize;
+                        let end = (4 + len).min(f.len());
+                        out.push((id, f[4..end].to_vec()));
+                    }
+                    WMsg::Close => out.push((u16::MAX, Vec::new())),
+                    WMsg::Ping => {}
+                }
+            }
+            out
+        }
+
+        /// The names in every M_CREA_LIST frame since the last drain.
+        fn lists(&mut self) -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            for (id, body) in self.drain() {
+                if id != M_CREA_LIST || body.len() < 5 {
+                    continue;
+                }
+                let count = u32::from_le_bytes(body[1..5].try_into().unwrap()) as usize;
+                let mut off = 5;
+                let mut names = Vec::new();
+                for _ in 0..count {
+                    // per character: pid u32, name strf(32), cls, race, level,
+                    // gm u8 each, xp u32, gold u32
+                    let raw = &body[off + 4..off + 36];
+                    let owned = String::from_utf8_lossy(raw);
+                    let name = owned.split('\0').next().unwrap_or("");
+                    names.push(name.to_string());
+                    off += 4 + 32 + 4 + 4 + 4;
+                }
+                out.push(names);
+            }
+            out
+        }
+
+        /// (ok, code) of the first M_AUTH_RESULT since the last drain.
+        fn auth_result(&mut self) -> Option<(bool, u8)> {
+            self.drain().into_iter().find_map(|(id, body)| {
+                if id != M_AUTH_RESULT || body.len() < 3 {
+                    return None;
+                }
+                Some((body[1] == 1, body[2]))
+            })
+        }
+    }
+
+    fn auth_payload(user: &str, pass: &str) -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(user, 24);
+        w.strf(pass, 32);
+        w.strf(pass, 32); // confirm field (register; login ignores it)
+        w.into_vec()
+    }
+
+    fn sel_payload() -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(0);
+        w.u32(0);
+        w.u32(0);
+        w.into_vec()
+    }
+
+    fn crea_payload(name: &str) -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(name, 32);
+        w.u8(0); // class
+        w.u8(0); // race
+        w.u16(1); // level
+        w.u8(0); // gm
+        for _ in 0..9 {
+            w.u16(50); // creation stats — derived server-side
+        }
+        w.into_vec()
+    }
+
+    fn del_payload(name: &str) -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(name, 32);
+        w.into_vec()
+    }
+
+    /// Seed a character row directly — a character saved before the account
+    /// system existed (owner = ''), the legacy every-character dump fodder.
+    fn seed_unowned(h: &mut Harness, name: &str) {
+        let mut cs = CharSave::default();
+        cs.world = "Aetheria".to_string();
+        cs.name = name.to_string();
+        let saves = h.world.saves.as_ref().unwrap();
+        saves.save(&cs).expect("seed save");
+    }
+
+    #[test]
+    fn accountless_socket_gets_an_empty_list() {
+        let mut h = Harness::new("accountless");
+        // Legacy characters with no owner: the pre-account-system dump fodder
+        seed_unowned(&mut h, "legacyhero");
+        seed_unowned(&mut h, "legacytwo");
+        // An account-less socket asks for the saved-character list: it must
+        // get an empty list, not every character in the database
+        h.send(1, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![Vec::<String>::new()], "account-less list must be empty");
+    }
+
+    #[test]
+    fn blank_login_binds_no_account() {
+        let mut h = Harness::new("blank");
+        seed_unowned(&mut h, "legacyhero");
+        // Blank username: rejected by name_ok (3..=20 chars, [A-Za-z0-9-_])
+        h.send(1, M_LOGIN, auth_payload("", ""));
+        let (ok, code) = h.auth_result().unwrap();
+        assert!(!ok, "blank username must not sign in");
+        assert_eq!(code, AUTH_BAD_NAME);
+        // The socket still has no account: the list stays empty
+        h.send(1, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![Vec::<String>::new()], "blank-name socket must list nothing");
+    }
+
+    #[test]
+    fn character_lists_are_scoped_per_account() {
+        let mut h = Harness::new("scoped");
+        seed_unowned(&mut h, "legacyhero");
+        // alice: register, create her character, list
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        h.send(1, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![vec!["alicechar".to_string()]]);
+        // bob: his own list shows only his own character
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        h.drain();
+        h.send(2, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![vec!["bobchar".to_string()]]);
+        // LOGOUT unbinds the slot: the list goes empty again
+        h.send(2, M_LOGOUT, vec![]);
+        h.send(2, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![Vec::<String>::new()], "post-logout list must be empty");
+        // Wrong password: no binding, empty list
+        h.send(2, M_LOGIN, auth_payload("bob", "wrongpw"));
+        let (ok, code) = h.auth_result().unwrap();
+        assert!(!ok);
+        assert_eq!(code, AUTH_BAD_PASSWORD);
+        h.send(2, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![Vec::<String>::new()], "wrong-password socket must list nothing");
+    }
+
+    #[test]
+    fn case_variant_sign_in_keeps_the_scope() {
+        let mut h = Harness::new("case");
+        // alice registers and creates her character
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        // Sign in with a different spelling of the same account (NOCASE
+        // lookup): the binding stores the account's own spelling, so the
+        // list still resolves to alice's character, not an empty one
+        h.send(2, M_LOGIN, auth_payload("ALICE", "s3cret!"));
+        let (ok, _) = h.auth_result().unwrap();
+        assert!(ok, "case-variant sign-in must resolve");
+        h.send(2, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![vec!["alicechar".to_string()]]);
+    }
+
+    #[test]
+    fn cross_account_join_and_delete_are_refused() {
+        let mut h = Harness::new("cross");
+        // alice: register + alicechar
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        // bob: register + bobchar
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        h.drain();
+        // bob tries to create alice's character: a taken name is a form
+        // error — M_CREA_ERR beside the name input, not a fatal disconnect
+        h.send(2, M_CREA_REQ, crea_payload("alicechar"));
+        let frames = h.drain();
+        assert!(
+            frames.iter().any(|(id, _)| *id == M_CREA_ERR),
+            "cross-account join must reply M_CREA_ERR"
+        );
+        // bob tries to delete it: refused; the refresh shows only bob's own
+        h.send(2, M_CREA_DEL, del_payload("alicechar"));
+        let lists = h.lists();
+        assert_eq!(lists.last(), Some(&vec!["bobchar".to_string()]));
+        // alicechar survived: alice still lists it
+        h.send(1, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![vec!["alicechar".to_string()]]);
+    }
+
+    #[test]
+    fn second_sign_in_kicks_only_the_older_slot() {
+        let mut h = Harness::new("kick");
+        // alice registers on slot 1 and puts her character in the world
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        // slot 2 signs into the same account: the older slot must be the one
+        // kicked (M_KICK + socket close) — the new slot keeps the account and
+        // still lists its own character
+        h.send(2, M_LOGIN, auth_payload("alice", "s3cret!"));
+        let frames = h.drain();
+        assert_eq!(
+            frames.iter().find(|(id, _)| *id == M_AUTH_RESULT).map(|(_, b)| b[1] == 1),
+            Some(true),
+            "the second sign-in must land"
+        );
+        assert!(
+            frames.iter().any(|(id, _)| *id == M_KICK),
+            "the older slot must receive M_KICK"
+        );
+        assert!(
+            frames.iter().any(|(id, _)| *id == u16::MAX),
+            "the older slot's socket must be closed"
+        );
+        h.send(2, M_CREA_SEL, sel_payload());
+        assert_eq!(h.lists(), vec![vec!["alicechar".to_string()]]);
+        // The kicked client's session resume — a fresh socket re-authing the
+        // same account — is itself the newest sign-in: it takes the account
+        // over and kicks the slot that signed in after it. This is the server
+        // half of the contract the clients rely on: the kicked client shows
+        // the kick screen instead of resuming, so the resume never fires.
+        h.send(3, M_LOGIN, auth_payload("alice", "s3cret!"));
+        let frames = h.drain();
+        assert_eq!(
+            frames.iter().find(|(id, _)| *id == M_AUTH_RESULT).map(|(_, b)| b[1] == 1),
+            Some(true),
+            "the resumed sign-in must land"
+        );
+        assert!(
+            frames.iter().any(|(id, _)| *id == M_KICK),
+            "the resumed slot must kick the newer slot"
+        );
     }
 }

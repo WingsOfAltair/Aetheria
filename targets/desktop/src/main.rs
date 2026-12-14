@@ -484,15 +484,23 @@ fn main() {
             }
             if let Some(ws) = a.ws.as_mut() {
                 let pump_res = ws.pump(&mut net_buf);
+                // Feed whatever arrived even as the socket closes: the
+                // server's kick frame and its FIN usually land in one read
+                // batch (the writer flushes the frame, then shuts the socket
+                // down), and a lost M_KICK means the kicked client never
+                // enters the kick state — its session-resume reconnect then
+                // silently re-auths and kicks the client that just signed in,
+                // and two desktop clients flap the account between them
+                // (both disconnect instead of only the older one).
+                if !net_buf.is_empty() {
+                    a.client.feed(&net_buf);
+                    net_buf.clear();
+                }
                 if pump_res.is_err() || ws.closed {
                     a.ws = None;
                     a.client.connected = false;
                     a.next_reconnect = Instant::now() + Duration::from_secs(1);
                 } else {
-                    if !net_buf.is_empty() {
-                        a.client.feed(&net_buf);
-                        net_buf.clear();
-                    }
                     // drain outbound queue
                     while let Some(f) = a.client.tx.first() {
                         match ws.send(f) {
