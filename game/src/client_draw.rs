@@ -11,7 +11,7 @@ use lf_world::{
     D_PILLAR, D_REED, D_ROCK, D_ROOF_A, D_ROOF_B, D_ROOF_C, D_SAVECRYSTAL, D_SIGN, D_SNOWBUSH, D_TENT, D_TREE1, D_TREE2, D_WALL_A, D_WELL,
     N_GEM, N_HERB, N_IRON, N_SLIME, N_STONE, N_WOOD,
 };
-use lf_rpg::{abilities, xp_to_next, BUILDS, RECIPES, SHOP_STOCK, QUESTS, can_craft, monster};
+use lf_rpg::{abilities, xp_to_next, BUILDS, RECIPES, SHOP_STOCK, QUESTS, can_craft, monster, mount_def};
 use lf_rpg::Recipe;
 
 use super::client::{Client, CItem, CPlayer, Scene, TILE, rarity_color};
@@ -49,12 +49,16 @@ pub struct Inp {
 }
 
 /// One active touch contact. `id` is the browser pointerId / Windows touch id,
-/// stable while the finger stays down.
+/// stable while the finger stays down. `down` latches true when the finger
+/// lands and the target clears it after each frame: button hit tests fire per
+/// contact, so a stick finger can keep holding while another finger taps
+/// RUN/RIDE/ATK at the same time.
 #[derive(Clone)]
 pub struct Touch {
     pub id: u32,
     pub x: i32,
     pub y: i32,
+    pub down: bool,
 }
 impl Inp {
     pub fn down(&self, k: u32) -> bool {
@@ -311,7 +315,10 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
     c.mouse_y = inp.mouse_y;
     c.lmb = inp.lmb;
     c.rmb = inp.rmb;
-    c.lmb_edge = inp.lmb_edge;
+    // attack edge: the mouse click, or an ATK button contact tap — the stick
+    // finger holds lmb, so a second finger's ATK tap never latches the mouse
+    // edge; update() consumes this once per frame
+    c.lmb_edge = inp.lmb_edge || ts.atk_btn;
     // USE button on the touch overlay raises the interact edge
     c.rmb_edge = inp.rmb_edge || ts.use_btn;
     // hotkeys
@@ -356,6 +363,12 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         if near_build(c, 4) || near_build(c, 0) {
             c.send_save_req();
         }
+    } else if inp.edge(109) {
+        // M: ride / dismount cycle (the touch RIDE button mirrors this)
+        c.toggle_mount();
+    } else if inp.edge(16) {
+        // Shift: run toggle (the touch RUN button mirrors this)
+        c.toggle_run();
     }
 }
 
@@ -376,6 +389,10 @@ struct TState {
     stick: (f32, f32),
     /// USE button was tapped this frame (the click that started on it)
     use_btn: bool,
+    /// ATK button contact tap this frame: raises the attack edge. The stick
+    /// finger holds lmb, so a second finger's ATK tap never latches the mouse
+    /// edge — update() consumes c.lmb_edge once per frame.
+    atk_btn: bool,
 }
 
 // stick zone: bottom-left thumb rest, above the status bars
@@ -396,6 +413,18 @@ const BTN_ATK: (i32, i32, i32) = (850, 440, 36);
 const BTN_USE: (i32, i32, i32) = (926, 506, 27);
 const BTN_MENU: (i32, i32, i32) = (850, 530, 27);
 const BTN_ABC: (i32, i32, i32) = (776, 506, 27);
+// mount / run toggles (World scene only): RIDE above ATK, RUN left of it
+const BTN_RIDE: (i32, i32, i32) = (850, 372, 27);
+const BTN_RUN: (i32, i32, i32) = (776, 440, 27);
+
+// virtual-keyboard letter rows, upper + lower (the CAPS key picks one)
+const KB_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+const KB_ROW2U: [&str; 10] = ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"];
+const KB_ROW2L: [&str; 10] = ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"];
+const KB_ROW3U: [&str; 9] = ["A", "S", "D", "F", "G", "H", "J", "K", "L"];
+const KB_ROW3L: [&str; 9] = ["a", "s", "d", "f", "g", "h", "j", "k", "l"];
+const KB_ROW4U: [&str; 7] = ["Z", "X", "C", "V", "B", "N", "M"];
+const KB_ROW4L: [&str; 7] = ["z", "x", "c", "v", "b", "n", "m"];
 
 fn in_circ(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
     let dx = x - cx;
@@ -405,6 +434,20 @@ fn in_circ(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
 
 fn in_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
     x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+/// A button tap this frame: a contact that just went down inside the rect
+/// (per-finger — a stick finger can hold while another taps), OR the mouse
+/// click edge over it. Both paths landing on the same button still fire once.
+fn tap_hit(inp: &Inp, x: i32, y: i32, w: i32, h: i32) -> bool {
+    inp.touches.iter().any(|t| t.down && in_rect(t.x, t.y, x, y, w, h))
+        || (inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, x, y, w, h))
+}
+
+/// Circular version of tap_hit for the round action buttons.
+fn tap_hit_c(inp: &Inp, cx: i32, cy: i32, r: i32) -> bool {
+    inp.touches.iter().any(|t| t.down && in_circ(t.x, t.y, cx, cy, r))
+        || (inp.lmb_edge && in_circ(inp.mouse_x, inp.mouse_y, cx, cy, r))
 }
 
 /// Classify the current contacts: virtual-stick vector + USE tap. Runs before
@@ -480,11 +523,13 @@ fn touch_state(c: &mut Client, inp: &Inp) -> TState {
         c.stick_knob.1 + (knob.1 - c.stick_knob.1) * KNOB_EASE,
     );
 
-    // USE: the click that started on the button (mouse_x/y tracks the latest
-    // contact — the one that produced the lmb edge)
-    let use_btn =
-        inp.lmb_edge && in_circ(inp.mouse_x, inp.mouse_y, BTN_USE.0, BTN_USE.1, BTN_USE.2);
-    TState { stick: c.stick_vec, use_btn }
+    // USE / ATK: per-finger contact taps — a stick finger can keep holding
+    // (lmb stays latched) while another finger taps a button, so each button
+    // hit-tests the contacts that just went down; the mouse edge path covers
+    // mouse/pen players (the click that started on the button).
+    let use_btn = tap_hit_c(inp, BTN_USE.0, BTN_USE.1, BTN_USE.2);
+    let atk_btn = tap_hit_c(inp, BTN_ATK.0, BTN_ATK.1, BTN_ATK.2);
+    TState { stick: c.stick_vec, use_btn, atk_btn }
 }
 
 /// Draw the touch layer and handle its buttons. Keyboard keys push characters
@@ -536,42 +581,70 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     );
     d.textc(BTN_ABC.0, BTN_ABC.1 - 4, "ABC", 1, rgba(230, 232, 250, 255));
 
+    // ---- mount / run toggles (world scene only) ----
+    if c.scene == Scene::World {
+        let riding = c.my().map(|p| p.mount != 0).unwrap_or(false);
+        let running = c.my().map(|p| p.running).unwrap_or(false);
+        let ride_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2));
+        let run_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_RUN.0, BTN_RUN.1, BTN_RUN.2));
+        d.circle(BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2 as f32, rgba(20, 22, 36, if ride_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2 as f32, 2,
+            if riding { rgba(230, 190, 80, 255) } else if ride_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_RIDE.0, BTN_RIDE.1 - 4, "RIDE", 1, rgba(230, 232, 250, 255));
+        d.circle(BTN_RUN.0, BTN_RUN.1, BTN_RUN.2 as f32, rgba(20, 22, 36, if run_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_RUN.0, BTN_RUN.1, BTN_RUN.2 as f32, 2,
+            if running { rgba(120, 220, 140, 255) } else if run_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_RUN.0, BTN_RUN.1 - 4, "RUN", 1, rgba(230, 232, 250, 255));
+    }
+
     // ---- button actions ----
-    if inp.lmb_edge {
-        if in_circ(inp.mouse_x, inp.mouse_y, BTN_MENU.0, BTN_MENU.1, BTN_MENU.2) {
-            // cycle panels: inv -> quest -> craft -> shop -> chat -> close
-            c.panel = match c.panel {
-                0 => 1,
-                1 => 2,
-                2 => 3,
-                3 => 6,
-                6 => 4,
-                4 => 0,
-                _ => 0,
-            };
-            if c.panel == 4 {
-                c.kb_open = true;
-            }
-        } else if in_circ(inp.mouse_x, inp.mouse_y, BTN_ABC.0, BTN_ABC.1, BTN_ABC.2) {
-            c.kb_open = !c.kb_open;
+    // Independent checks, not a chain: each finger's contact fires its own
+    // button (two thumbs can press two buttons in one frame), and the mouse
+    // edge still fires for mouse/pen players.
+    if tap_hit_c(inp, BTN_MENU.0, BTN_MENU.1, BTN_MENU.2) {
+        // cycle panels: inv -> quest -> craft -> shop -> chat -> close
+        c.panel = match c.panel {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 6,
+            6 => 4,
+            4 => 0,
+            _ => 0,
+        };
+        if c.panel == 4 {
+            c.kb_open = true;
         }
+    }
+    if tap_hit_c(inp, BTN_ABC.0, BTN_ABC.1, BTN_ABC.2) {
+        c.kb_open = !c.kb_open;
+    }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2) {
+        c.toggle_mount();
+    }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_RUN.0, BTN_RUN.1, BTN_RUN.2) {
+        c.toggle_run();
     }
 
     // ---- virtual keyboard (name / chat entry) ----
     // open triggers: ABC button, tapping the creation name field, tapping the
     // chat input box, tapping a login field
-    if c.scene == Scene::Creation && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 90, 50, 300, 22) {
+    if c.scene == Scene::Creation && tap_hit(inp, 90, 50, 300, 22) {
         c.kb_open = true;
     }
-    if c.scene == Scene::Login && inp.lmb_edge {
-        if in_rect(inp.mouse_x, inp.mouse_y, 330, 264, 300, 22)
-            || in_rect(inp.mouse_x, inp.mouse_y, 330, 302, 300, 22)
-            || (c.login_mode == 1 && in_rect(inp.mouse_x, inp.mouse_y, 330, 344, 300, 22))
+    if c.scene == Scene::Login {
+        if tap_hit(inp, 330, 264, 300, 22)
+            || tap_hit(inp, 330, 302, 300, 22)
+            || (c.login_mode == 1 && tap_hit(inp, 330, 344, 300, 22))
         {
             c.kb_open = true;
         }
     }
-    if c.panel == 4 && inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, 282, 376, 324, 22) {
+    if c.panel == 4 && tap_hit(inp, 282, 376, 324, 22) {
         c.kb_open = true;
     }
     if c.kb_open {
@@ -580,12 +653,32 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
         let ky = vh - 190;
         d.rect(kx, ky, kw, 178, rgba(14, 16, 28, 245));
         d.recto(kx, ky, kw, 178, 1, rgba(100, 106, 155, 255));
-        let rows: [&[(&str, i32)]; 4] = [
-            &[("1", 28), ("2", 28), ("3", 28), ("4", 28), ("5", 28), ("6", 28), ("7", 28), ("8", 28), ("9", 28), ("0", 28)],
-            &[("Q", 28), ("W", 28), ("E", 28), ("R", 28), ("T", 28), ("Y", 28), ("U", 28), ("I", 28), ("O", 28), ("P", 28)],
-            &[("A", 28), ("S", 28), ("D", 28), ("F", 28), ("G", 28), ("H", 28), ("J", 28), ("K", 28), ("L", 28), ("DEL", 59)],
-            &[("Z", 28), ("X", 28), ("C", 28), ("V", 28), ("B", 28), ("N", 28), ("M", 28), (",", 28), (".", 28), ("SPC", 56), ("OK", 44)],
-        ];
+        // letter rows flip case with the CAPS key; ?123 swaps them for the
+        // symbols page so case-sensitive passwords and special chars can be
+        // typed without a physical keyboard
+        let rows: Vec<Vec<(&str, i32)>> = if c.kb_sym {
+            vec![
+                vec![("!", 28), ("@", 28), ("#", 28), ("$", 28), ("%", 28), ("^", 28), ("&", 28), ("*", 28), ("-", 28), ("_", 28)],
+                vec![("+", 28), ("=", 28), ("(", 28), (")", 28), ("[", 28), ("]", 28), ("{", 28), ("}", 28), ("|", 28), ("\\", 28)],
+                vec![(":", 28), (";", 28), ("\"", 28), ("'", 28), ("<", 28), (">", 28), (",", 28), (".", 28), ("?", 28), ("`", 28)],
+                vec![("ABC", 44), ("SPC", 44), ("DEL", 56), ("OK", 44)],
+            ]
+        } else {
+            let (r2, r3, r4) = if c.kb_caps { (KB_ROW2U, KB_ROW3U, KB_ROW4U) } else { (KB_ROW2L, KB_ROW3L, KB_ROW4L) };
+            let mut row3: Vec<(&str, i32)> = vec![("CAPS", 44)];
+            row3.extend(r3.iter().map(|s| (*s, 28)));
+            row3.push(("DEL", 56));
+            let mut row4: Vec<(&str, i32)> = vec![("?123", 44)];
+            row4.extend(r4.iter().map(|s| (*s, 28)));
+            row4.push(("SPC", 56));
+            row4.push(("OK", 44));
+            vec![
+                KB_DIGITS.iter().map(|s| (*s, 28)).collect(),
+                r2.iter().map(|s| (*s, 28)).collect(),
+                row3,
+                row4,
+            ]
+        };
         let mut y = ky + 10;
         for row in rows.iter() {
             let w: i32 = row.iter().map(|(_, w)| *w + 3).sum::<i32>() - 3;
@@ -593,7 +686,7 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             for (label, wkey) in row.iter() {
                 // SEND replaces OK while the chat panel owns the keyboard
                 let ok: &str = if *label == "OK" && c.panel == 4 { "SEND" } else { *label };
-                if inp.lmb_edge && in_rect(inp.mouse_x, inp.mouse_y, x, y, *wkey, 30) {
+                if tap_hit(inp, x, y, *wkey, 30) {
                     if *label == "DEL" {
                         kb_back(c);
                     } else if *label == "SPC" {
@@ -606,6 +699,13 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
                             c.panel = 0;
                         }
                         c.kb_open = false;
+                    } else if *label == "CAPS" {
+                        // sticky: stays until tapped again
+                        c.kb_caps = !c.kb_caps;
+                    } else if *label == "?123" {
+                        c.kb_sym = true;
+                    } else if *label == "ABC" {
+                        c.kb_sym = false;
                     } else {
                         let b = label.as_bytes();
                         if b.len() == 1 {
@@ -614,10 +714,12 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
                     }
                 }
                 let hot = inp.touches.iter().any(|t| in_rect(t.x, t.y, x, y, *wkey, 30));
+                // CAPS stays lit while the toggle is on
+                let lit = *label == "CAPS" && c.kb_caps;
                 d.rect(x, y, *wkey, 30, rgba(30, 32, 52, if hot { 255 } else { 230 }));
                 d.recto(
                     x, y, *wkey, 30, 1,
-                    if hot { rgba(150, 160, 220, 255) } else { rgba(95, 100, 145, 255) },
+                    if hot || lit { rgba(150, 160, 220, 255) } else { rgba(95, 100, 145, 255) },
                 );
                 d.textc(x + *wkey / 2, y + 11, ok, 1, rgba(230, 232, 250, 255));
                 x += *wkey + 3;
@@ -628,8 +730,9 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
 }
 
 /// Keyboard char -> the scene's text field (creation name / chat buffer / title
-/// name). Mirrors handle_input's entry filters; the keyboard's own keys are
-/// already valid chars, so no graphic-only rule here.
+/// name). Mirrors handle_input's entry filters (the title name takes '-' or
+/// alphanumerics, the login username likewise plus '_'), so the keyboard's own
+/// keys can't slip an invalid char into a validated field.
 fn kb_push(c: &mut Client, ch: char) {
     match c.scene {
         // The 25-char cap lives inside the arm: a guarded arm used to fall
@@ -640,9 +743,17 @@ fn kb_push(c: &mut Client, ch: char) {
             }
             c.creation_err.clear();
         }
-        Scene::Title if c.char_name.len() < 25 => c.char_name.push(ch),
+        Scene::Title => {
+            if (ch == '-' || ch.is_ascii_alphanumeric()) && c.char_name.len() < 25 {
+                c.char_name.push(ch);
+            }
+        }
         Scene::Login => match c.auth_field {
-            0 => { if c.account_name.len() < 20 { c.account_name.push(ch); } }
+            0 => {
+                if (ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') && c.account_name.len() < 20 {
+                    c.account_name.push(ch);
+                }
+            }
             1 => { if c.account_pass.len() < 32 { c.account_pass.push(ch); } }
             _ => { if c.account_confirm.len() < 32 { c.account_confirm.push(ch); } }
         },
@@ -1271,6 +1382,21 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             }
             d.ring(sx, sy, 8.0, 1, mix(gc, rgba(255, 255, 255, 255), 0.4));
         }
+        // mount sprite under the rider (drawn before the body so the rider
+        // sits on top); run dust trails behind while actually moving
+        if p.mount != 0 {
+            draw_mount(d, sx, sy, p.facing, p.mount, p.anim == 1, c.t);
+        }
+        if p.running && p.anim == 1 {
+            for i in 0..3 {
+                let ph = (c.t * 7.0 + i as f32 * 2.1).sin();
+                let k = 6.0 + i as f32 * 4.0;
+                let bx = sx - (p.facing.cos() * k) as i32;
+                let by = sy + 2 - (p.facing.sin() * k) as i32 + (ph * 1.5) as i32;
+                let a = (40.0 + 50.0 * (ph * 0.5 + 0.5)) as u8;
+                d.circle(bx, by, 2.0, rgba(200, 190, 170, a));
+            }
+        }
         if p.id == c.me {
             d.ring(sx, sy + 4, 9.0, 1, rgba(240, 240, 255, 200));
         }
@@ -1324,6 +1450,67 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     if c.fx.flash > 0.0 {
         let a = (c.fx.flash * 90.0).min(90.0) as u8;
         d.rect(0, 0, vw, vh, rgba((c.fx.flash_c >> 16 & 0xff) as u8, (c.fx.flash_c >> 8 & 0xff) as u8, (c.fx.flash_c & 0xff) as u8, a));
+    }
+}
+
+/// Rideable-mount sprite (horse for now) drawn under the rider. Four-way
+/// facing: east/west show the side view (head on the facing side); north/south
+/// put the head + ears at the leading end of travel and the tail at the
+/// trailing end — south (toward the camera) gets eyes, north shows the back of
+/// the head. `bob` phases the gallop while moving. Future mount kinds vary
+/// `coat` here — the body plan stays.
+fn draw_mount(d: &mut DrawList, sx: i32, sy: i32, facing: f32, kind: u8, bob: bool, t: f32) {
+    let coat = match kind {
+        1 => rgba(150, 104, 56, 255), // horse
+        _ => rgba(140, 140, 150, 255),
+    };
+    let dark = mix(coat, rgba(0, 0, 0, 255), 0.35);
+    let by = if bob { (t * 7.0).sin().round() as i32 } else { 0 };
+    let ax = facing.cos();
+    let ay = facing.sin();
+    if ay.abs() > ax.abs() {
+        // north/south: head + ears at the leading end, tail at the trailing end
+        // body (narrow + tall)
+        d.rect(sx - 5, sy - 7 + by, 10, 12, coat);
+        // legs flanking the body
+        d.rect(sx - 7, sy - 1 + by, 3, 7, dark);
+        d.rect(sx + 4, sy - 1 + by, 3, 7, dark);
+        if ay > 0.0 {
+            // south (down): tail above, head below with eyes (front view)
+            d.line(sx, sy - 7 + by, sx, sy - 12 + by, 1, dark);
+            d.rect(sx - 4, sy + 5 + by, 8, 6, coat);
+            d.rect(sx - 4, sy + 11 + by, 2, 3, coat);
+            d.rect(sx + 2, sy + 11 + by, 2, 3, coat);
+            d.circle(sx - 2, sy + 8 + by, 1.0, rgba(20, 20, 24, 255));
+            d.circle(sx + 2, sy + 8 + by, 1.0, rgba(20, 20, 24, 255));
+        } else {
+            // north (up): tail below, head above (back of head: no eyes)
+            d.line(sx, sy + 5 + by, sx, sy + 10 + by, 1, dark);
+            d.rect(sx - 4, sy - 13 + by, 8, 6, coat);
+            d.rect(sx - 4, sy - 16 + by, 2, 3, coat);
+            d.rect(sx + 2, sy - 16 + by, 2, 3, coat);
+        }
+    } else {
+        // east/west: side view, head on the facing side
+        let dir: f32 = if ax >= 0.0 { 1.0 } else { -1.0 };
+        // legs
+        d.rect(sx - 9, sy + 1 + by, 3, 8, dark);
+        d.rect(sx - 4, sy + 1 + by, 3, 8, dark);
+        d.rect(sx + 2, sy + 1 + by, 3, 8, dark);
+        d.rect(sx + 6, sy + 1 + by, 3, 8, dark);
+        // body
+        d.rect(sx - 11, sy - 5 + by, 22, 8, coat);
+        // neck + head on the facing side
+        let hx = sx + (dir * 9.0) as i32;
+        d.rect(hx - 3, sy - 13 + by, 7, 11, coat);
+        // ears
+        d.rect(hx - 3, sy - 16 + by, 2, 3, coat);
+        d.rect(hx + 1, sy - 16 + by, 2, 3, coat);
+        // mane + tail
+        d.line(hx - (dir * 2.0) as i32, sy - 13 + by, hx - (dir * 4.0) as i32, sy - 4 + by, 1, dark);
+        d.line(sx - (dir * 11.0) as i32, sy - 2 + by, sx - (dir * 14.0) as i32, sy + 3 + by, 1, dark);
+        // eye
+        d.circle(hx + (dir * 2.0) as i32, sy - 10 + by, 1.0, rgba(20, 20, 24, 255));
     }
 }
 
@@ -1386,6 +1573,10 @@ fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         d.rect(bx, by + 36, ((c.xp as f32 / need as f32).clamp(0.0, 1.0) * 224.0) as i32, 4, rgba(230, 190, 60, 255));
         d.text(bx, by + 46, &format!("{}g", c.gold), 1, rgba(255, 215, 80, 255));
         d.text(bx + 150, by + 46, &format!("tier {}", c.tier), 1, rgba(170, 190, 230, 255));
+        // mount / run state
+        let ride = mount_def(p.mount).map(|m| m.name.to_lowercase()).unwrap_or_else(|| "foot".to_string());
+        d.text(bx, by + 57, &format!("ride: {}  run: {}", ride, if p.running { "on" } else { "off" }), 1,
+            if p.mount != 0 || p.running { rgba(200, 215, 245, 255) } else { rgba(130, 135, 165, 255) });
     }
 
     // ability bar
@@ -1966,7 +2157,7 @@ mod stick_tests {
     fn stick_anchors_at_touch_down() {
         let mut c = Client::default();
         // land 30 px above the zone center, drag 40 px right of the anchor
-        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY - 30 }]);
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY - 30 , down: false }]);
         touch_state(&mut c, &i);
         assert_eq!(c.stick_anchor, Some((1, STICK_CX, STICK_CY - 30)));
         i.touches[0].x = STICK_CX + 40;
@@ -1984,7 +2175,7 @@ mod stick_tests {
     #[test]
     fn stick_holds_past_the_rim() {
         let mut c = Client::default();
-        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY , down: false }]);
         touch_state(&mut c, &i);
         i.touches[0].x = STICK_CX + 300; // way outside the zone
         for _ in 0..25 {
@@ -2000,7 +2191,7 @@ mod stick_tests {
     #[test]
     fn stick_eases_out_on_release() {
         let mut c = Client::default();
-        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY , down: false }]);
         touch_state(&mut c, &i);
         // drag 40 px off the anchor, let the vector settle
         i.touches[0].x = STICK_CX + 40;
@@ -2024,7 +2215,7 @@ mod stick_tests {
     #[test]
     fn stick_deadzone_and_ramp() {
         let mut c = Client::default();
-        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY , down: false }]);
         touch_state(&mut c, &i);
         let ts = touch_state(&mut c, &i);
         assert!(near(ts.stick, (0.0, 0.0), 0.001), "{:?}", ts.stick);
@@ -2042,7 +2233,7 @@ mod stick_tests {
     #[test]
     fn knob_follows_and_clamps_to_rim() {
         let mut c = Client::default();
-        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY }]);
+        let mut i = inp(vec![Touch { id: 1, x: STICK_CX, y: STICK_CY , down: false }]);
         touch_state(&mut c, &i);
         i.touches[0].x = STICK_CX + 200;
         for _ in 0..25 {
@@ -2057,8 +2248,8 @@ mod stick_tests {
     fn stick_handoff_to_second_finger() {
         let mut c = Client::default();
         let mut i = inp(vec![
-            Touch { id: 1, x: STICK_CX, y: STICK_CY },
-            Touch { id: 2, x: STICK_CX + 20, y: STICK_CY },
+            Touch { id: 1, x: STICK_CX, y: STICK_CY , down: false },
+            Touch { id: 2, x: STICK_CX + 20, y: STICK_CY , down: false },
         ]);
         touch_state(&mut c, &i);
         assert_eq!(c.stick_anchor, Some((1, STICK_CX, STICK_CY)));
@@ -2073,5 +2264,231 @@ mod stick_tests {
         }
         let ts = touch_state(&mut c, &i);
         assert!(near(ts.stick, (30.0 / 62.0, 0.0), 0.01), "{:?}", ts.stick);
+    }
+}
+
+#[cfg(test)]
+mod kb_tests {
+    use super::*;
+    use crate::client::Client;
+
+    /// One frame with a single contact tapping (x, y): the contact latches
+    /// lmb like a touch begin, so the in-canvas buttons hit-test it.
+    fn tap_frame(c: &mut Client, x: i32, y: i32) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: x,
+            mouse_y: y,
+            lmb: true,
+            rmb: false,
+            lmb_edge: true,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: vec![Touch { id: 1, x, y, down: true }],
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    // keyboard geometry: kw=400 centered -> kx=280; ky = 600-190 = 410;
+    // rows step 36. Row 3 (CAPS/DEL) width 382 -> x0 = 289; row 4 (?123/OK)
+    // width 367 -> x0 = 296; symbols row 4 (ABC/SPC/DEL/OK) width 197 ->
+    // x0 = 381.
+
+    /// CAPS toggles sticky caps: the tap flips kb_caps until tapped again.
+    #[test]
+    fn caps_key_toggles_letter_case() {
+        let mut c = Client::default();
+        c.scene = Scene::Login;
+        c.auth_field = 1;
+        c.kb_open = true;
+        // row 3 CAPS key: x 289..333, y 492..522
+        tap_frame(&mut c, 311, 500);
+        assert!(c.kb_caps, "CAPS tap did not toggle caps on");
+        tap_frame(&mut c, 311, 500);
+        assert!(!c.kb_caps, "CAPS tap did not toggle caps off");
+    }
+
+    /// ?123 swaps the letter rows for the symbols page; ABC swaps back.
+    #[test]
+    fn symbols_page_swaps_rows() {
+        let mut c = Client::default();
+        c.scene = Scene::Login;
+        c.auth_field = 1;
+        c.kb_open = true;
+        // row 4 ?123 key: x 296..340, y 528..558
+        tap_frame(&mut c, 318, 540);
+        assert!(c.kb_sym, "?123 tap did not open the symbols page");
+        // symbols row 4 ABC key: x 381..425, same row band
+        tap_frame(&mut c, 400, 540);
+        assert!(!c.kb_sym, "ABC tap did not return to letters");
+    }
+
+    /// The password field keeps case and symbols — case-sensitive logins.
+    #[test]
+    fn password_keeps_case_and_symbols() {
+        let mut c = Client::default();
+        c.scene = Scene::Login;
+        c.auth_field = 1;
+        kb_push(&mut c, 'H');
+        kb_push(&mut c, 'a');
+        kb_push(&mut c, '#');
+        kb_push(&mut c, ' ');
+        assert_eq!(c.account_pass, "Ha# ");
+    }
+
+    /// The username field mirrors handle_input: alphanumerics, '-' and '_'
+    /// only — a symbol key pressed while username is focused does nothing.
+    #[test]
+    fn username_filters_symbols() {
+        let mut c = Client::default();
+        c.scene = Scene::Login;
+        c.auth_field = 0;
+        kb_push(&mut c, '@');
+        kb_push(&mut c, 'b');
+        kb_push(&mut c, '_');
+        kb_push(&mut c, '-');
+        assert_eq!(c.account_name, "b_-");
+    }
+}
+
+#[cfg(test)]
+mod multitouch_tests {
+    use super::*;
+    use crate::client::Client;
+    use lf_net::{M_ATTACK, M_MOUNT, M_RUN};
+
+    /// One frame with the given contacts. lmb stays true and the mouse edge
+    /// is off — that is the stick-held state on both targets (the web latches
+    /// lmb_edge only while !lmb), so every button fire below must come through
+    /// the per-contact path.
+    fn frame(c: &mut Client, touches: Vec<Touch>, lmb_edge: bool, mouse: (i32, i32)) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: mouse.0,
+            mouse_y: mouse.1,
+            lmb: true,
+            rmb: false,
+            lmb_edge,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches,
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    fn rider(c: &mut Client) {
+        c.me = 7;
+        c.players.push(CPlayer {
+            id: 7, name: "hero".into(), cls: 0, zone: 0, level: 1, x: 0.0, y: 0.0,
+            hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+        });
+    }
+
+    fn sent(c: &Client) -> Vec<(u16, Vec<u8>)> {
+        c.tx
+            .iter()
+            .map(|f| (u16::from_le_bytes([f[0], f[1]]), f[4..].to_vec()))
+            .collect()
+    }
+
+    /// The stick finger holds the zone (lmb latched, no mouse edge) while a
+    /// second finger taps RUN: the per-contact path fires the toggle.
+    #[test]
+    fn stick_hold_plus_second_finger_taps_run() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: BTN_RUN.0, y: BTN_RUN.1, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let f = sent(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_RUN && p.first() == Some(&1)),
+            "{f:?}"
+        );
+    }
+
+    /// Two fingers tap RUN and RIDE in the same frame: the independent checks
+    /// fire both buttons (a chained else-if would drop the second).
+    #[test]
+    fn two_fingers_two_buttons_same_frame() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: BTN_RUN.0, y: BTN_RUN.1, down: true },
+                Touch { id: 2, x: BTN_RIDE.0, y: BTN_RIDE.1, down: true },
+            ],
+            false,
+            (BTN_RUN.0, BTN_RUN.1),
+        );
+        let f = sent(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_RUN && p.first() == Some(&1)),
+            "{f:?}"
+        );
+        assert!(
+            f.iter().any(|(id, p)| *id == M_MOUNT && p.first() == Some(&1)),
+            "{f:?}"
+        );
+    }
+
+    /// Two fingers landing on the SAME button fire it once (the tap is a bool,
+    /// not per contact).
+    #[test]
+    fn two_fingers_same_button_fire_once() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: BTN_RUN.0, y: BTN_RUN.1, down: true },
+                Touch { id: 2, x: BTN_RUN.0 + 5, y: BTN_RUN.1, down: true },
+            ],
+            false,
+            (BTN_RUN.0, BTN_RUN.1),
+        );
+        let f = sent(&c);
+        assert_eq!(f.iter().filter(|(id, _)| *id == M_RUN).count(), 1, "{f:?}");
+    }
+
+    /// A second finger taps ATK while the stick finger holds: the contact tap
+    /// raises the attack edge — update() consumes it and sends the attack
+    /// (no monster in range, target 0).
+    #[test]
+    fn atk_button_contact_tap_attacks() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: BTN_ATK.0, y: BTN_ATK.1, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let f = sent(&c);
+        assert!(f.iter().any(|(id, _)| *id == M_ATTACK), "{f:?}");
     }
 }

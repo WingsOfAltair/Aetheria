@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
-use lf_rpg::Item;
+use lf_rpg::{Item, MOUNTS};
 
 use crate::events::SimEvent;
 
@@ -85,6 +85,9 @@ pub struct CPlayer {
     pub combo: bool,
     pub target: u32,
     pub max_ench: u32,
+    pub mount: u8, // rideable mount id (0 = on foot, 1.. = MOUNTS)
+    pub running: bool, // run toggle: doubles walking speed
+    pub anim: u8, // 0 idle, 1 moving, 2 attacking
 }
 pub struct CMonster {
     pub id: u32,
@@ -253,6 +256,11 @@ pub struct Client {
     pub touch_on: bool,
     /// virtual keyboard open (name / chat entry)
     pub kb_open: bool,
+    /// virtual keyboard CAPS toggle: letters type upper while on (sticky, so
+    /// a mixed-case password doesn't need CAPS between every character)
+    pub kb_caps: bool,
+    /// virtual keyboard shows the ?123 symbols page instead of letters
+    pub kb_sym: bool,
     /// Floating-stick anchor: the stick contact's id + the point the stick
     /// finger first went down. The stick vector is measured from this point,
     /// so a thumb landing anywhere in the zone drags a full-range stick;
@@ -374,6 +382,8 @@ impl Default for Client {
             rmb_edge: false,
             touch_on: false,
             kb_open: false,
+            kb_caps: false,
+            kb_sym: false,
             stick_anchor: None,
             stick_vec: (0.0, 0.0),
             stick_knob: (0.0, 0.0),
@@ -467,6 +477,8 @@ impl Client {
             rmb_edge: false,
             touch_on: false,
             kb_open: false,
+            kb_caps: false,
+            kb_sym: false,
             stick_anchor: None,
             stick_vec: (0.0, 0.0),
             stick_knob: (0.0, 0.0),
@@ -923,6 +935,43 @@ impl Client {
         w.u8(b);
         self.send_raw(M_MOVE_ITEM, &w.b);
     }
+
+    /// ride / dismount: desired mount id (0 = on foot, 1.. = MOUNTS table)
+    pub fn send_mount(&mut self, id: u8) {
+        let mut w = W::new();
+        w.u8(id);
+        self.send_raw(M_MOUNT, &w.b);
+    }
+
+    /// run toggle (0 = walking, 1 = running)
+    pub fn send_run(&mut self, on: u8) {
+        let mut w = W::new();
+        w.u8(on);
+        self.send_raw(M_RUN, &w.b);
+    }
+
+    /// RIDE cycle (touch button + M hotkey): on foot -> each mount in turn ->
+    /// dismount. The server is the authority; the client only picks the next
+    /// state from its own mirror and asks for it (M_MOUNT carries the id).
+    pub fn toggle_mount(&mut self) {
+        if self.me == 0 {
+            return;
+        }
+        let cur = self.my().map(|p| p.mount).unwrap_or(0);
+        // cycle list: 0 (on foot) followed by every mount id, in table order
+        let ids: Vec<u8> = std::iter::once(0u8).chain(MOUNTS.iter().map(|m| m.id)).collect();
+        let idx = ids.iter().position(|m| *m == cur).unwrap_or(0);
+        self.send_mount(ids[(idx + 1) % ids.len()]);
+    }
+
+    /// RUN toggle (touch button + Shift hotkey): doubles walking speed
+    pub fn toggle_run(&mut self) {
+        if self.me == 0 {
+            return;
+        }
+        let cur = self.my().map(|p| p.running).unwrap_or(false);
+        self.send_run(if cur { 0 } else { 1 });
+    }
     pub fn send_chat(&mut self, s: &str) {
         self.send_raw(M_CHAT, s.as_bytes());
     }
@@ -1308,6 +1357,9 @@ impl Client {
             let flags = r.u8();
             let target = r.u32();
             let max_ench = r.u8() as u32;
+            let mount = r.u8();
+            let running = r.u8() != 0;
+            let anim = r.u8();
             self.players.push(CPlayer {
                 id, name, cls, zone, level, x, y,
                 hp, maxhp, mp, maxmp, gold, xp, facing,
@@ -1317,6 +1369,9 @@ impl Client {
                 combo: flags & 8 != 0,
                 target,
                 max_ench,
+                mount,
+                running,
+                anim,
             });
         }
         // monsters
@@ -1820,5 +1875,54 @@ mod tests {
         c.log_out();
         assert!(c.session_user.is_empty());
         assert!(c.session_pass.is_empty());
+    }
+
+    fn rider(c: &mut Client) {
+        c.me = 7;
+        c.players.push(CPlayer {
+            id: 7, name: "hero".into(), cls: 0, zone: 0, level: 1, x: 0.0, y: 0.0,
+            hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+        });
+    }
+
+    #[test]
+    fn toggle_mount_cycles_foot_horse_dismount() {
+        let mut c = Client::default();
+        rider(&mut c);
+        // on foot -> horse
+        c.toggle_mount();
+        let f = frames(&c);
+        assert_eq!(f.last().unwrap().0, M_MOUNT);
+        assert_eq!(f.last().unwrap().1[0], 1);
+        // server echo: now riding -> next tap dismounts
+        c.players[0].mount = 1;
+        c.toggle_mount();
+        let f = frames(&c);
+        assert_eq!(f.last().unwrap().0, M_MOUNT);
+        assert_eq!(f.last().unwrap().1[0], 0);
+    }
+
+    #[test]
+    fn toggle_run_flips_the_flag() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.toggle_run();
+        let f = frames(&c);
+        assert_eq!(f.last().unwrap().0, M_RUN);
+        assert_eq!(f.last().unwrap().1[0], 1);
+        c.players[0].running = true;
+        c.toggle_run();
+        assert_eq!(frames(&c).last().unwrap().1[0], 0);
+    }
+
+    #[test]
+    fn toggles_without_a_character_send_nothing() {
+        let mut c = Client::default();
+        c.me = 0;
+        c.toggle_mount();
+        c.toggle_run();
+        assert!(c.tx.is_empty());
     }
 }

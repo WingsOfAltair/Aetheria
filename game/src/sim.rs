@@ -19,6 +19,9 @@ pub const GROUND_TTL: f32 = 180.0;
 pub const MON_RESPAWN: f32 = 20.0;
 pub const BOSS_RESPAWN: f32 = 300.0;
 pub const PLAYER_R: f32 = 0.35;
+/// run-toggle multiplier: the RUN toggle doubles walking speed. Mount and run
+/// stack — a ridden runner covers 6x base speed.
+pub const RUN_MULT: f32 = 2.0;
 
 // ---------------------------------------------------------------------------
 // Entities
@@ -76,6 +79,8 @@ pub enum Action {
     GmKick(u32),
     GmTeleport(i32, i32),
     SaveReq,
+    SetMount(u8),            // mount id: 0 = dismount, 1.. = MOUNTS table
+    SetRun(u8),              // 0/1: run toggle (doubles walking speed)
     EditTile(u32, i32, i32, u8, u8, u8), // zone, x, y, biome, solid, deco
     EditNode(u32, i32, i32, u8),         // zone, x, y, ty (255 = remove)
     EditCamp(u32, i32, i32),             // zone (zone 0 only), x, y
@@ -150,6 +155,9 @@ pub struct Player {
     pub ac_atk: f32,
     pub ac_banned: bool,
     pub last_pos: (f32, f32),
+    // mounts & movement modes (transient — not saved)
+    pub mount: u8, // rideable mount id: 0 = on foot, 1.. = lf_rpg::MOUNTS
+    pub running: bool, // run toggle: doubles walking speed
 }
 
 impl Player {
@@ -209,6 +217,8 @@ impl Player {
             ac_atk: 0.0,
             ac_banned: false,
             last_pos: (x, y),
+            mount: 0,
+            running: false,
         };
         // starter gear
         let starter = match cls {
@@ -236,6 +246,12 @@ impl Player {
     }
     pub fn is_bot(&self) -> bool { self.bot.is_some() }
     pub fn is_ranged(&self) -> bool { CLASSES[self.cls as usize].ranged_basic }
+
+    /// effective movement speed: base spd × mount multiplier × run multiplier
+    pub fn move_speed(&self) -> f32 {
+        let run = if self.running { RUN_MULT } else { 1.0 };
+        self.spd * mount_speed_mult(self.mount) * run
+    }
 }
 
 #[derive(Clone)]
@@ -965,6 +981,8 @@ impl WorldSim {
                     self.ev(SimEvent::System { text: "You must be at the save camp to save.".into() });
                 }
             }
+            Action::SetMount(id) => self.do_set_mount(i, id),
+            Action::SetRun(v) => self.do_set_run(i, v),
             Action::EditTile(zone, x, y, biome, solid, deco) => {
                 let gm = self.players[i].gm;
                 crate::level::edit_tile(self, gm, zone, x, y, biome, solid, deco);
@@ -1006,6 +1024,45 @@ impl WorldSim {
         }
         self.players[i].chat_cd = 0.5;
         self.ev(SimEvent::Chat { from: pid, text: t });
+    }
+
+    /// mount / dismount: `id` 0 = on foot, 1.. = lf_rpg::MOUNTS table
+    fn do_set_mount(&mut self, i: usize, id: u8) {
+        let (name, cur) = {
+            let p = &self.players[i];
+            (p.name.clone(), p.mount)
+        };
+        if id == cur {
+            return;
+        }
+        if id != 0 && mount_def(id).is_none() {
+            self.ev(SimEvent::System { text: "Unknown mount.".into() });
+            return;
+        }
+        self.players[i].mount = id;
+        if let Some(md) = mount_def(id) {
+            self.ev(SimEvent::System { text: format!("{} mounts a {}.", name, md.name.to_lowercase()) });
+        } else {
+            self.ev(SimEvent::System { text: format!("{} dismounts.", name) });
+        }
+    }
+
+    /// run toggle: doubles walking speed (stacks with a mount)
+    fn do_set_run(&mut self, i: usize, v: u8) {
+        let (name, cur) = {
+            let p = &self.players[i];
+            (p.name.clone(), p.running)
+        };
+        let now = v != 0;
+        if cur == now {
+            return;
+        }
+        self.players[i].running = now;
+        if now {
+            self.ev(SimEvent::System { text: format!("{} breaks into a run!", name) });
+        } else {
+            self.ev(SimEvent::System { text: format!("{} stops running.", name) });
+        }
     }
 
     fn do_party_invite(&mut self, i: usize, pid: u32) {
@@ -1069,7 +1126,8 @@ impl WorldSim {
                 let (nx, ny) = normalize(dx, dy);
                 let map = &self.zones[p.zone as usize];
                 let (ox, oy) = (p.x, p.y);
-                let (mx, my) = move_entity(map, p.x, p.y, nx * p.spd * DT, ny * p.spd * DT, PLAYER_R);
+                let spd = p.move_speed();
+                let (mx, my) = move_entity(map, p.x, p.y, nx * spd * DT, ny * spd * DT, PLAYER_R);
                 p.x = mx;
                 p.y = my;
                 p.facing = face_from_vec(mx - ox, my - oy);
@@ -2150,7 +2208,7 @@ impl WorldSim {
                 // speed check
                 let moved = dist(p.last_pos.0, p.last_pos.1, p.x, p.y);
                 p.last_pos = (p.x, p.y);
-                let max_move = p.spd / SIM_HZ as f32 * 1.9 + 0.02;
+                let max_move = p.move_speed() / SIM_HZ as f32 * 1.9 + 0.02;
                 let mut wm = false;
                 let mut wa = false;
                 if !p.dead && moved > max_move {
@@ -2272,5 +2330,134 @@ pub fn node_key(ty: u8) -> &'static str {
         N_SLIME => "slime_gel",
         N_GEM => "gem",
         _ => "wood",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mounts & running
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Find a horizontal lane of >= 26 consecutive open tiles so distance
+    /// tests can move in a straight line without walls clipping the measure.
+    fn open_lane(sim: &WorldSim) -> Option<(f32, f32)> {
+        for z in 0..sim.zones.len() {
+            let map = &sim.zones[z];
+            for ty in 4..(map.h - 4) {
+                let mut run_start: Option<i32> = None;
+                for tx in 4..(map.w - 4) {
+                    if map.solid_at(tx, ty) {
+                        run_start = None;
+                        continue;
+                    }
+                    let rs = *run_start.get_or_insert(tx);
+                    if tx - rs + 1 >= 26 {
+                        return Some((((rs + tx) as f32) / 2.0 + 0.5, ty as f32 + 0.5));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn rider_sim() -> (WorldSim, u32) {
+        let mut sim = WorldSim::new(1337, "mounts");
+        let pid = sim.spawn_player("rider".into(), 0, 1, 0, None);
+        (sim, pid)
+    }
+
+    #[test]
+    fn move_speed_scales_with_mount_and_run() {
+        let (mut sim, pid) = rider_sim();
+        let base = sim.player(pid).unwrap().spd;
+        assert!((sim.player(pid).unwrap().move_speed() - base).abs() < 1e-4);
+        sim.player_mut(pid).unwrap().mount = 1;
+        assert!((sim.player(pid).unwrap().move_speed() - base * 3.0).abs() < 1e-4);
+        sim.player_mut(pid).unwrap().running = true;
+        assert!((sim.player(pid).unwrap().move_speed() - base * 6.0).abs() < 1e-4);
+        sim.player_mut(pid).unwrap().mount = 0;
+        assert!((sim.player(pid).unwrap().move_speed() - base * 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mounted_run_distances_scale() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        let base = sim.player(pid).unwrap().spd;
+        let mut dist = |mount: u8, running: bool| -> f32 {
+            {
+                let p = sim.player_mut(pid).unwrap();
+                p.x = lx;
+                p.y = ly;
+                p.mount = mount;
+                p.running = running;
+                p.inp = Input { dx: 1, dy: 0 };
+                p.last_pos = (p.x, p.y);
+            }
+            for _ in 0..8 {
+                sim.step_movement();
+            }
+            sim.player(pid).unwrap().x - lx
+        };
+        let foot = dist(0, false);
+        let horse = dist(1, false);
+        let runner = dist(0, true);
+        let both = dist(1, true);
+        let expect = |mult: f32| base * mult / 30.0 * 8.0;
+        assert!((foot - expect(1.0)).abs() < 0.05, "foot {foot} vs {}", expect(1.0));
+        assert!((horse - expect(3.0)).abs() < 0.05, "horse {horse} vs {}", expect(3.0));
+        assert!((runner - expect(2.0)).abs() < 0.05, "runner {runner} vs {}", expect(2.0));
+        assert!((both - expect(6.0)).abs() < 0.05, "both {both} vs {}", expect(6.0));
+    }
+
+    #[test]
+    fn mounted_movement_does_not_trip_anticheat() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.mount = 1;
+            p.running = true;
+            p.inp = Input { dx: 1, dy: 0 };
+            p.last_pos = (p.x, p.y);
+        }
+        for _ in 0..8 {
+            sim.step_movement();
+            sim.step_anticheat();
+        }
+        let p = sim.player(pid).unwrap();
+        assert!(p.x > lx + 1.0, "player did not move (x={})", p.x);
+        assert!(p.ac_viol < 1.0, "mounted+run movement flagged: viol={}", p.ac_viol);
+    }
+
+    #[test]
+    fn set_mount_validates_and_announces() {
+        let (mut sim, pid) = rider_sim();
+        sim.do_set_mount(0, 1);
+        assert_eq!(sim.player(pid).unwrap().mount, 1);
+        let evs = sim.drain_events();
+        assert!(
+            matches!(evs.last(), Some(SimEvent::System { text }) if text.ends_with("mounts a horse.")),
+            "events: {evs:?}"
+        );
+        // unknown id: rejected, still mounted
+        sim.do_set_mount(0, 200);
+        assert_eq!(sim.player(pid).unwrap().mount, 1);
+        // dismount
+        sim.do_set_mount(0, 0);
+        assert_eq!(sim.player(pid).unwrap().mount, 0);
+    }
+
+    #[test]
+    fn set_run_toggles() {
+        let (mut sim, pid) = rider_sim();
+        sim.do_set_run(0, 1);
+        assert!(sim.player(pid).unwrap().running);
+        sim.do_set_run(0, 0);
+        assert!(!sim.player(pid).unwrap().running);
     }
 }

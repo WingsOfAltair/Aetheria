@@ -21,8 +21,9 @@ use lf_net::{
     M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT,
     M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
     M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
-    M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_PARTY_INVITE,
-    M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL,
+    M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT,
+    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
+    M_SHOP_BUY, M_SHOP_SELL,
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
     M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
@@ -593,6 +594,8 @@ impl World {
             M_EDIT_PORTAL => Action::EditPortal(r.u32(), r.i32(), r.i32(), r.u32()),
             M_SAVE_LEVEL => Action::SaveLevel(r.u32()),
             M_RESET_LEVEL => Action::ResetLevel(r.u32()),
+            M_MOUNT => Action::SetMount(r.u8()),
+            M_RUN => Action::SetRun(r.u8()),
             _ => return,
         };
         // level-editor actions mutate the map -> re-sync that zone to everyone
@@ -763,6 +766,11 @@ impl World {
             w.u32(p.target);
             let max_ench: u32 = p.eq.iter().map(|e| e.as_ref().map(|i| i.enchant).unwrap_or(0)).max().unwrap_or(0);
             w.u8(max_ench.min(255) as u8);
+            // mounts & movement modes (79-byte player record: ... ench, mount,
+            // running, anim)
+            w.u8(p.mount);
+            w.u8(p.running as u8);
+            w.u8(p.anim);
         }
         w.u32(self.sim.monsters.len() as u32);
         for m in &self.sim.monsters {

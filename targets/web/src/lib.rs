@@ -127,6 +127,10 @@ pub extern "C" fn a_frame(_dt_ms: u32) {
         a.lmb_edge = false;
         a.rmb_edge = false;
         a.backspace = false;
+        // per-contact tap edges live exactly one frame
+        for t in a.touches.iter_mut() {
+            t.down = false;
+        }
 
         if a.client.connected {
             a.connected_ever = true;
@@ -207,7 +211,10 @@ pub extern "C" fn a_mouse_btn(btn: u32, down: u32) {
 /// Finger down. Mirrors the mouse model: lmb latches + edge, and the contact
 /// position becomes mouse_x/y (facing + hit tests). JS calls this from
 /// pointerdown (pointerType != "mouse") and suppresses the compatibility
-/// mouse events, so the touch path is the only one that fires.
+/// mouse events, so the touch path is the only one that fires. The contact
+/// latches down=true for exactly one frame (a_frame clears it): button hit
+/// tests fire per finger, so the stick finger can hold lmb while another
+/// finger taps RUN/RIDE/ATK/keyboard keys.
 #[no_mangle]
 pub extern "C" fn a_touch_begin(id: u32, x: i32, y: i32) {
     unsafe {
@@ -221,8 +228,9 @@ pub extern "C" fn a_touch_begin(id: u32, x: i32, y: i32) {
             Some(t) => {
                 t.x = x;
                 t.y = y;
+                t.down = true;
             }
-            None => a.touches.push(Touch { id, x, y }),
+            None => a.touches.push(Touch { id, x, y, down: true }),
         }
     }
 }

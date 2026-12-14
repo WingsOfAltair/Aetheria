@@ -186,6 +186,8 @@ fn vk_map(vk: u32) -> Option<u32> {
         0x53 => Some(115), // S
         0x54 => Some(116), // T
         0x59 => Some(121), // Y
+        0x4D => Some(109), // M (ride/dismount cycle)
+        0x10 => Some(16), // SHIFT (run toggle)
         0x31 => Some(49), // 1
         0x32 => Some(50), // 2
         0x33 => Some(51), // 3
@@ -317,7 +319,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                     t.x = vx;
                                     t.y = vy;
                                 }
-                                None => a.touches.push(Touch { id: ti.id_touch, x: vx, y: vy }),
+                                // new contact: latch down for this frame so
+                                // the button hit tests fire per finger
+                                None => a.touches.push(Touch { id: ti.id_touch, x: vx, y: vy, down }),
                             }
                             a.lmb = true;
                             if down {
@@ -537,6 +541,10 @@ fn main() {
             a.lmb_edge = false;
             a.rmb_edge = false;
             a.backspace = false;
+            // per-contact tap edges live exactly one frame
+            for t in a.touches.iter_mut() {
+                t.down = false;
+            }
 
             rasterize(&mut a.fb, VW, VH, &d, &a.font, &a.images);
 

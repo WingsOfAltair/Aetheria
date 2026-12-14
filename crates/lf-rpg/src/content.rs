@@ -22,6 +22,29 @@ pub const CLASSES: [ClassDef; 4] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Mounts — rideable companions. Id 0 means "on foot" (never listed); real
+// mounts start at 1. Add an entry to extend the stable (wolves, drakes, ...):
+// the sim speed math, wire sync and the client ride-cycle all key off `id`.
+// ---------------------------------------------------------------------------
+pub struct MountDef {
+    pub id: u8, // wire id: 0 = foot, 1.. = this table
+    pub key: &'static str,
+    pub name: &'static str,
+    pub speed_mult: f32, // multiplier on walking speed while ridden
+}
+pub const MOUNTS: [MountDef; 1] = [
+    MountDef { id: 1, key: "horse", name: "Horse", speed_mult: 3.0 },
+];
+/// mount lookup by wire id (None = on foot / unknown)
+pub fn mount_def(id: u8) -> Option<&'static MountDef> {
+    MOUNTS.iter().find(|m| m.id == id)
+}
+/// speed multiplier for a mount id (1.0 on foot)
+pub fn mount_speed_mult(id: u8) -> f32 {
+    mount_def(id).map(|m| m.speed_mult).unwrap_or(1.0)
+}
+
+// ---------------------------------------------------------------------------
 // Items
 // ---------------------------------------------------------------------------
 pub struct ItemDef {

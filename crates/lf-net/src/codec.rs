@@ -56,6 +56,8 @@ pub const M_REGISTER: u16 = 46; // c->s (account sign-up: + confirm strf(32))
 pub const M_AUTH_RESULT: u16 = 47; // s->c (u8 sub, u8 ok, u8 code, user strf(24), msg strf(48))
 pub const M_LOGOUT: u16 = 48; // c->s (clear the socket's account; empty payload)
 pub const M_CREA_ERR: u16 = 49; // s->c (creation request rejected: reason strf(64))
+pub const M_MOUNT: u16 = 50; // c->s (u8 mount id: 0 = dismount, 1.. = MOUNTS id)
+pub const M_RUN: u16 = 51; // c->s (u8 0/1: run toggle — doubles walking speed)
 
 // Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
 pub const AUTH_OK: u8 = 0; // signed in
