@@ -25,15 +25,18 @@ pub const CLASSES: [ClassDef; 4] = [
 // Mounts — rideable companions. Id 0 means "on foot" (never listed); real
 // mounts start at 1. Add an entry to extend the stable (wolves, drakes, ...):
 // the sim speed math, wire sync and the client ride-cycle all key off `id`.
+// A mount carries two gaits — walking (walk_mult) and running (speed_mult);
+// the RUN toggle switches between them while ridden (it never stacks).
 // ---------------------------------------------------------------------------
 pub struct MountDef {
     pub id: u8, // wire id: 0 = foot, 1.. = this table
     pub key: &'static str,
     pub name: &'static str,
-    pub speed_mult: f32, // multiplier on walking speed while ridden
+    pub speed_mult: f32, // multiplier while ridden at a run (the fast gait)
+    pub walk_mult: f32, // multiplier while walking (the slow gait)
 }
 pub const MOUNTS: [MountDef; 1] = [
-    MountDef { id: 1, key: "horse", name: "Horse", speed_mult: 3.0 },
+    MountDef { id: 1, key: "horse", name: "Horse", speed_mult: 3.0, walk_mult: 1.5 },
 ];
 /// mount lookup by wire id (None = on foot / unknown)
 pub fn mount_def(id: u8) -> Option<&'static MountDef> {

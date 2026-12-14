@@ -22,7 +22,7 @@ use lf_net::{
     M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
     M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
     M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT,
-    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
+    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_LOOT, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
     M_SHOP_BUY, M_SHOP_SELL,
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
@@ -596,6 +596,7 @@ impl World {
             M_RESET_LEVEL => Action::ResetLevel(r.u32()),
             M_MOUNT => Action::SetMount(r.u8()),
             M_RUN => Action::SetRun(r.u8()),
+            M_LOOT => Action::Loot,
             _ => return,
         };
         // level-editor actions mutate the map -> re-sync that zone to everyone

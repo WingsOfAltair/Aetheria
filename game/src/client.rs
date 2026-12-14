@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::{Item, MOUNTS};
@@ -86,7 +86,8 @@ pub struct CPlayer {
     pub target: u32,
     pub max_ench: u32,
     pub mount: u8, // rideable mount id (0 = on foot, 1.. = MOUNTS)
-    pub running: bool, // run toggle: doubles walking speed
+    pub running: bool, // run toggle: doubles walking speed on foot; a ridden
+                       //   mount's gait switch (walk <-> gallop)
     pub anim: u8, // 0 idle, 1 moving, 2 attacking
 }
 pub struct CMonster {
@@ -943,11 +944,19 @@ impl Client {
         self.send_raw(M_MOUNT, &w.b);
     }
 
-    /// run toggle (0 = walking, 1 = running)
+    /// run toggle (0 = walking, 1 = running; while ridden it switches the
+    /// mount's gait instead of stacking speed)
     pub fn send_run(&mut self, on: u8) {
         let mut w = W::new();
         w.u8(on);
         self.send_raw(M_RUN, &w.b);
+    }
+
+    /// LOOT: collect the ground drops around the player (dead-monster loot,
+    /// dropped items) — the LOOT touch button + L hotkey. The sim sweeps a
+    /// generous radius; the walk-over pickup only covers the tiny tier radius.
+    pub fn send_loot(&mut self) {
+        self.send_raw(M_LOOT, &[]);
     }
 
     /// RIDE cycle (touch button + M hotkey): on foot -> each mount in turn ->
@@ -964,7 +973,8 @@ impl Client {
         self.send_mount(ids[(idx + 1) % ids.len()]);
     }
 
-    /// RUN toggle (touch button + Shift hotkey): doubles walking speed
+    /// RUN toggle (touch button + Shift hotkey): doubles walking speed on foot;
+    /// while ridden it switches the mount's gait (walk <-> gallop)
     pub fn toggle_run(&mut self) {
         if self.me == 0 {
             return;
@@ -1915,6 +1925,17 @@ mod tests {
         c.players[0].running = true;
         c.toggle_run();
         assert_eq!(frames(&c).last().unwrap().1[0], 0);
+    }
+
+    #[test]
+    fn send_loot_sends_an_empty_frame() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.send_loot();
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_LOOT);
+        assert!(f[0].1.is_empty());
     }
 
     #[test]

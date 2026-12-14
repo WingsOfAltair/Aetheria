@@ -19,8 +19,9 @@ pub const GROUND_TTL: f32 = 180.0;
 pub const MON_RESPAWN: f32 = 20.0;
 pub const BOSS_RESPAWN: f32 = 300.0;
 pub const PLAYER_R: f32 = 0.35;
-/// run-toggle multiplier: the RUN toggle doubles walking speed. Mount and run
-/// stack — a ridden runner covers 6x base speed.
+/// run-toggle multiplier: on foot, the RUN toggle doubles walking speed.
+/// While ridden the toggle switches the mount's gait (walk <-> gallop) —
+/// RUN_MULT never stacks on the mount multiplier.
 pub const RUN_MULT: f32 = 2.0;
 
 // ---------------------------------------------------------------------------
@@ -80,7 +81,9 @@ pub enum Action {
     GmTeleport(i32, i32),
     SaveReq,
     SetMount(u8),            // mount id: 0 = dismount, 1.. = MOUNTS table
-    SetRun(u8),              // 0/1: run toggle (doubles walking speed)
+    SetRun(u8),              // 0/1: run toggle (doubles walking speed; a ridden
+                             //   mount switches gait walk <-> gallop)
+    Loot,                    // collect nearby ground drops (LOOT button / L)
     EditTile(u32, i32, i32, u8, u8, u8), // zone, x, y, biome, solid, deco
     EditNode(u32, i32, i32, u8),         // zone, x, y, ty (255 = remove)
     EditCamp(u32, i32, i32),             // zone (zone 0 only), x, y
@@ -157,7 +160,8 @@ pub struct Player {
     pub last_pos: (f32, f32),
     // mounts & movement modes (transient — not saved)
     pub mount: u8, // rideable mount id: 0 = on foot, 1.. = lf_rpg::MOUNTS
-    pub running: bool, // run toggle: doubles walking speed
+    pub running: bool, // run toggle: doubles walking speed on foot; a ridden
+                       //   mount's gait switch (walk <-> gallop)
 }
 
 impl Player {
@@ -247,10 +251,17 @@ impl Player {
     pub fn is_bot(&self) -> bool { self.bot.is_some() }
     pub fn is_ranged(&self) -> bool { CLASSES[self.cls as usize].ranged_basic }
 
-    /// effective movement speed: base spd × mount multiplier × run multiplier
+    /// effective movement speed. On foot: base spd x run multiplier. Ridden,
+    /// the run toggle is the mount's gait switch — walking pace (walk_mult)
+    /// vs running pace (speed_mult); RUN_MULT no longer stacks on the mount.
     pub fn move_speed(&self) -> f32 {
+        if self.mount != 0 {
+            if let Some(m) = mount_def(self.mount) {
+                return self.spd * if self.running { m.speed_mult } else { m.walk_mult };
+            }
+        }
         let run = if self.running { RUN_MULT } else { 1.0 };
-        self.spd * mount_speed_mult(self.mount) * run
+        self.spd * run
     }
 }
 
@@ -983,6 +994,7 @@ impl WorldSim {
             }
             Action::SetMount(id) => self.do_set_mount(i, id),
             Action::SetRun(v) => self.do_set_run(i, v),
+            Action::Loot => self.with_player(i, |sim, p| sim.do_loot(p)),
             Action::EditTile(zone, x, y, biome, solid, deco) => {
                 let gm = self.players[i].gm;
                 crate::level::edit_tile(self, gm, zone, x, y, biome, solid, deco);
@@ -1040,6 +1052,12 @@ impl WorldSim {
             return;
         }
         self.players[i].mount = id;
+        // mounting breaks the run toggle — you can't ride at a run: the mount
+        // starts at walking pace and the RUN toggle switches gaits while
+        // ridden (dismounting keeps the flag: the foot run resumes)
+        if id != 0 {
+            self.players[i].running = false;
+        }
         if let Some(md) = mount_def(id) {
             self.ev(SimEvent::System { text: format!("{} mounts a {}.", name, md.name.to_lowercase()) });
         } else {
@@ -1047,11 +1065,12 @@ impl WorldSim {
         }
     }
 
-    /// run toggle: doubles walking speed (stacks with a mount)
+    /// run toggle: doubles walking speed on foot; while ridden it switches the
+    /// mount's gait (walk <-> gallop) — RUN_MULT never stacks on the mount
     fn do_set_run(&mut self, i: usize, v: u8) {
-        let (name, cur) = {
+        let (name, cur, mounted) = {
             let p = &self.players[i];
-            (p.name.clone(), p.running)
+            (p.name.clone(), p.running, p.mount != 0)
         };
         let now = v != 0;
         if cur == now {
@@ -1059,9 +1078,19 @@ impl WorldSim {
         }
         self.players[i].running = now;
         if now {
-            self.ev(SimEvent::System { text: format!("{} breaks into a run!", name) });
+            let text = if mounted {
+                format!("{} breaks into a gallop!", name)
+            } else {
+                format!("{} breaks into a run!", name)
+            };
+            self.ev(SimEvent::System { text });
         } else {
-            self.ev(SimEvent::System { text: format!("{} stops running.", name) });
+            let text = if mounted {
+                format!("{} slows to a walk.", name)
+            } else {
+                format!("{} stops running.", name)
+            };
+            self.ev(SimEvent::System { text });
         }
     }
 
@@ -1515,6 +1544,49 @@ impl WorldSim {
             let owner = self.buildings[bi].owner;
             let _ = (kind, owner);
             return; // chest UI handled client-side via actions
+        }
+    }
+
+    /// LOOT (button / L hotkey): sweep the ground drops around the player into
+    /// the inventory — dead-monster loot and dropped items, nearest first. The
+    /// walk-over pickup only covers the tiny tier radius; this reaches LOOT_R.
+    fn do_loot(&mut self, p: &mut Player) {
+        const LOOT_R: f32 = 2.5;
+        let mut cands: Vec<(f32, usize)> = self
+            .ground
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.zone == p.zone)
+            .map(|(gi, g)| (dist(g.x, g.y, p.x, p.y), gi))
+            .filter(|(d, _)| *d <= LOOT_R)
+            .collect();
+        if cands.is_empty() {
+            self.ev(SimEvent::System { text: "Nothing to loot nearby.".into() });
+            return;
+        }
+        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut taken: Vec<usize> = Vec::new();
+        let mut blocked = false;
+        for (_, gi) in cands {
+            // give_item enforces the inventory cap (stacking slots accept
+            // overflow); a refusal means the drop stays where it is
+            let g = &self.ground[gi];
+            if WorldSim::give_item(p, &g.item) {
+                let (gname, gcount, grarity, gkey) = (g.item.name.clone(), g.item.count, g.item.rarity, g.item.key.clone());
+                taken.push(gi);
+                self.ev(SimEvent::Pickup { id: p.id, name: gname, count: gcount, rarity: grarity });
+                crate::sim_quest::on_pickup(self, p.id, &gkey);
+            } else {
+                blocked = true;
+            }
+        }
+        if blocked {
+            self.ev(SimEvent::System { text: "Inventory full — drops stay on the ground.".into() });
+        }
+        // remove the taken drops, highest index first so earlier indices hold
+        taken.sort_unstable();
+        for gi in taken.into_iter().rev() {
+            self.ground.remove(gi);
         }
     }
 
@@ -2374,9 +2446,10 @@ mod tests {
         let base = sim.player(pid).unwrap().spd;
         assert!((sim.player(pid).unwrap().move_speed() - base).abs() < 1e-4);
         sim.player_mut(pid).unwrap().mount = 1;
-        assert!((sim.player(pid).unwrap().move_speed() - base * 3.0).abs() < 1e-4);
+        // ridden: the run toggle is the gait switch — walking pace, then gallop
+        assert!((sim.player(pid).unwrap().move_speed() - base * 1.5).abs() < 1e-4);
         sim.player_mut(pid).unwrap().running = true;
-        assert!((sim.player(pid).unwrap().move_speed() - base * 6.0).abs() < 1e-4);
+        assert!((sim.player(pid).unwrap().move_speed() - base * 3.0).abs() < 1e-4);
         sim.player_mut(pid).unwrap().mount = 0;
         assert!((sim.player(pid).unwrap().move_speed() - base * 2.0).abs() < 1e-4);
     }
@@ -2407,9 +2480,10 @@ mod tests {
         let both = dist(1, true);
         let expect = |mult: f32| base * mult / 30.0 * 8.0;
         assert!((foot - expect(1.0)).abs() < 0.05, "foot {foot} vs {}", expect(1.0));
-        assert!((horse - expect(3.0)).abs() < 0.05, "horse {horse} vs {}", expect(3.0));
+        // ridden: walking pace, then gallop — RUN_MULT never stacks on the mount
+        assert!((horse - expect(1.5)).abs() < 0.05, "horse {horse} vs {}", expect(1.5));
         assert!((runner - expect(2.0)).abs() < 0.05, "runner {runner} vs {}", expect(2.0));
-        assert!((both - expect(6.0)).abs() < 0.05, "both {both} vs {}", expect(6.0));
+        assert!((both - expect(3.0)).abs() < 0.05, "both {both} vs {}", expect(3.0));
     }
 
     #[test]
@@ -2459,5 +2533,84 @@ mod tests {
         assert!(sim.player(pid).unwrap().running);
         sim.do_set_run(0, 0);
         assert!(!sim.player(pid).unwrap().running);
+    }
+
+    /// mounting breaks the run toggle (you can't ride at a run); while ridden
+    /// the toggle switches gait walk <-> gallop; dismounting keeps the flag so
+    /// the foot run resumes.
+    #[test]
+    fn mount_run_toggle_is_a_gait_switch() {
+        let (mut sim, pid) = rider_sim();
+        sim.do_set_run(0, 1);
+        assert!(sim.player(pid).unwrap().running);
+        sim.do_set_mount(0, 1);
+        let p = sim.player(pid).unwrap();
+        assert!(!p.running, "mounting kept the run flag");
+        let ratio = p.move_speed() / p.spd;
+        assert!((ratio - 1.5).abs() < 1e-4, "walk pace {ratio} vs 1.5");
+        // gallop: the run toggle while ridden announces a gallop, not a run
+        sim.do_set_run(0, 1);
+        let evs = sim.drain_events();
+        assert!(
+            matches!(evs.last(), Some(SimEvent::System { text }) if text.ends_with("breaks into a gallop!")),
+            "events: {evs:?}"
+        );
+        let p = sim.player(pid).unwrap();
+        assert!(p.running);
+        let ratio = p.move_speed() / p.spd;
+        assert!((ratio - 3.0).abs() < 1e-4, "gallop {ratio} vs 3.0");
+        // dismount: the flag survives — the foot run resumes
+        sim.do_set_mount(0, 0);
+        let p = sim.player(pid).unwrap();
+        assert!(p.running);
+        let ratio = p.move_speed() / p.spd;
+        assert!((ratio - 2.0).abs() < 1e-4, "foot run {ratio} vs 2.0");
+    }
+
+    /// LOOT sweeps the ground drops within 2.5 tiles — nearest first — while
+    /// the walk-over pickup only covers the tiny tier radius. Far and other-
+    /// zone drops stay; the pickup events fire nearest-first.
+    #[test]
+    fn do_loot_sweeps_nearby_ground_drops() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        sim.ground.push(GroundItem { x: px + 1.0, y: py, item: item("wood"), zone, ttl: GROUND_TTL });
+        sim.ground.push(GroundItem { x: px + 2.0, y: py, item: item("stone"), zone, ttl: GROUND_TTL });
+        sim.ground.push(GroundItem { x: px + 10.0, y: py, item: item("iron"), zone, ttl: GROUND_TTL });
+        sim.ground.push(GroundItem { x: px + 1.0, y: py, item: item("herb"), zone: zone + 1, ttl: GROUND_TTL });
+        sim.drain_events();
+        let i = sim.players.iter().position(|p| p.id == pid).unwrap();
+        sim.with_player(i, |sim, p| sim.do_loot(p));
+        let p = sim.player(pid).unwrap();
+        assert!(p.inv.iter().any(|it| it.key == "wood"), "near drop 1 missing");
+        assert!(p.inv.iter().any(|it| it.key == "stone"), "near drop 2 missing");
+        assert_eq!(sim.ground.len(), 2, "far + other-zone drops must stay");
+        // nearest-first: wood (1.0) before stone (2.0)
+        let evs = sim.drain_events();
+        let pickups: Vec<String> = evs
+            .iter()
+            .filter_map(|e| match e {
+                SimEvent::Pickup { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let wood = item("wood").name;
+        assert_eq!(pickups.first(), Some(&wood), "pickup order {pickups:?}");
+    }
+
+    #[test]
+    fn do_loot_with_nothing_nearby_says_so() {
+        let (mut sim, pid) = rider_sim();
+        sim.drain_events();
+        let i = sim.players.iter().position(|p| p.id == pid).unwrap();
+        sim.with_player(i, |sim, p| sim.do_loot(p));
+        let evs = sim.drain_events();
+        assert!(
+            matches!(evs.last(), Some(SimEvent::System { text }) if text == "Nothing to loot nearby."),
+            "events: {evs:?}"
+        );
     }
 }

@@ -369,6 +369,9 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
     } else if inp.edge(16) {
         // Shift: run toggle (the touch RUN button mirrors this)
         c.toggle_run();
+    } else if inp.edge(108) {
+        // L: loot the ground drops around the player (the LOOT button mirrors this)
+        c.send_loot();
     }
 }
 
@@ -413,9 +416,11 @@ const BTN_ATK: (i32, i32, i32) = (850, 440, 36);
 const BTN_USE: (i32, i32, i32) = (926, 506, 27);
 const BTN_MENU: (i32, i32, i32) = (850, 530, 27);
 const BTN_ABC: (i32, i32, i32) = (776, 506, 27);
-// mount / run toggles (World scene only): RIDE above ATK, RUN left of it
+// mount / run toggles + loot (World scene only): RIDE above ATK, RUN left of
+// it, LOOT above RUN
 const BTN_RIDE: (i32, i32, i32) = (850, 372, 27);
 const BTN_RUN: (i32, i32, i32) = (776, 440, 27);
+const BTN_LOOT: (i32, i32, i32) = (776, 372, 27);
 
 // virtual-keyboard letter rows, upper + lower (the CAPS key picks one)
 const KB_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
@@ -581,12 +586,24 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     );
     d.textc(BTN_ABC.0, BTN_ABC.1 - 4, "ABC", 1, rgba(230, 232, 250, 255));
 
-    // ---- mount / run toggles (world scene only) ----
+    // ---- mount / run toggles + loot (world scene only) ----
     if c.scene == Scene::World {
         let riding = c.my().map(|p| p.mount != 0).unwrap_or(false);
         let running = c.my().map(|p| p.running).unwrap_or(false);
         let ride_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2));
         let run_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_RUN.0, BTN_RUN.1, BTN_RUN.2));
+        let loot_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2));
+        // LOOT announces itself: gold ring while a drop sits within the sweep
+        // radius the sim uses (2.5 tiles — 6.25 = 2.5 squared)
+        let loot_ready = c
+            .my()
+            .map(|mp| {
+                c.ground.iter().any(|g| {
+                    g.zone == c.zone
+                        && ((g.x - mp.x) * (g.x - mp.x) + (g.y - mp.y) * (g.y - mp.y)) <= 6.25
+                })
+            })
+            .unwrap_or(false);
         d.circle(BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2 as f32, rgba(20, 22, 36, if ride_hot { 235 } else { 200 }));
         d.ring(
             BTN_RIDE.0, BTN_RIDE.1, BTN_RIDE.2 as f32, 2,
@@ -599,6 +616,12 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             if running { rgba(120, 220, 140, 255) } else if run_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
         );
         d.textc(BTN_RUN.0, BTN_RUN.1 - 4, "RUN", 1, rgba(230, 232, 250, 255));
+        d.circle(BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2 as f32, rgba(20, 22, 36, if loot_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2 as f32, 2,
+            if loot_ready { rgba(230, 190, 80, 255) } else if loot_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_LOOT.0, BTN_LOOT.1 - 4, "LOOT", 1, rgba(230, 232, 250, 255));
     }
 
     // ---- button actions ----
@@ -628,6 +651,9 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     }
     if c.scene == Scene::World && tap_hit_c(inp, BTN_RUN.0, BTN_RUN.1, BTN_RUN.2) {
         c.toggle_run();
+    }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2) {
+        c.send_loot();
     }
 
     // ---- virtual keyboard (name / chat entry) ----
@@ -835,7 +861,7 @@ fn title(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         "loading characters ..."
     };
     d.textc(vw / 2, vh / 3 + 28, st, 1, rgba(255, 200, 90, 255));
-    d.textc(vw / 2, vh - 44, "I=inv  Q=quests  C=craft  H=shop  T=chat  G=gm  F9=editor  R=potion  1/2/3=skills", 1, rgba(120, 120, 150, 255));
+    d.textc(vw / 2, vh - 44, "I=inv  Q=quests  C=craft  H=shop  T=chat  G=gm  F9=editor  R=potion  L=loot  1/2/3=skills", 1, rgba(120, 120, 150, 255));
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,9 +1599,17 @@ fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         d.rect(bx, by + 36, ((c.xp as f32 / need as f32).clamp(0.0, 1.0) * 224.0) as i32, 4, rgba(230, 190, 60, 255));
         d.text(bx, by + 46, &format!("{}g", c.gold), 1, rgba(255, 215, 80, 255));
         d.text(bx + 150, by + 46, &format!("tier {}", c.tier), 1, rgba(170, 190, 230, 255));
-        // mount / run state
+        // mount / run state — while ridden the run toggle is the gait switch,
+        // so the line names the gait instead of on/off
         let ride = mount_def(p.mount).map(|m| m.name.to_lowercase()).unwrap_or_else(|| "foot".to_string());
-        d.text(bx, by + 57, &format!("ride: {}  run: {}", ride, if p.running { "on" } else { "off" }), 1,
+        let gait = if p.mount != 0 {
+            if p.running { "gallop" } else { "walk" }
+        } else if p.running {
+            "on"
+        } else {
+            "off"
+        };
+        d.text(bx, by + 57, &format!("ride: {}  run: {}", ride, gait), 1,
             if p.mount != 0 || p.running { rgba(200, 215, 245, 255) } else { rgba(130, 135, 165, 255) });
     }
 
@@ -2359,7 +2393,7 @@ mod kb_tests {
 mod multitouch_tests {
     use super::*;
     use crate::client::Client;
-    use lf_net::{M_ATTACK, M_MOUNT, M_RUN};
+    use lf_net::{M_ATTACK, M_MOUNT, M_LOOT, M_RUN};
 
     /// One frame with the given contacts. lmb stays true and the mouse edge
     /// is off — that is the stick-held state on both targets (the web latches
@@ -2490,5 +2524,25 @@ mod multitouch_tests {
         );
         let f = sent(&c);
         assert!(f.iter().any(|(id, _)| *id == M_ATTACK), "{f:?}");
+    }
+
+    /// A second finger taps LOOT while the stick finger holds: the contact tap
+    /// sends the loot sweep (empty payload).
+    #[test]
+    fn loot_button_contact_taps_loot() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: BTN_LOOT.0, y: BTN_LOOT.1, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let f = sent(&c);
+        assert!(f.iter().any(|(id, _)| *id == M_LOOT), "{f:?}");
     }
 }
