@@ -1,0 +1,9 @@
+=================================================
+  AETHERIA ONLINE — Lumenforge engine server
+=================================================
+[db] SQLite OK — 44 saved character(s)
+[net] WebSocket + HTTP on http://localhost:1337
+[web] serving web/dist as /
+[auth] slot 2: lootprobe signed in
+[crea] lootprobe: join request (class 0 level 30)
+[world] lootprobe joined (class 0 level 30true)

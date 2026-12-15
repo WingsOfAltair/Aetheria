@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_LOOT_BAG, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::{Item, MOUNTS};
@@ -103,12 +103,17 @@ pub struct CMonster {
     pub boss: bool,
     pub enraged: bool,
     pub ranged: bool,
+    pub humanoid: bool,
     pub target: u32,
 }
 pub struct CNpc { pub id: u32, pub name: String, pub role: String, pub x: f32, pub y: f32 }
 pub struct CNode { pub id: u32, pub x: i32, pub y: i32, pub ty: u8, pub uses: u32 }
 pub struct CBuilding { pub x: i32, pub y: i32, pub kind: u8, pub owner: u32, pub hp: f32 }
 pub struct CGround { pub zone: u32, pub x: f32, pub y: f32, pub item: CItem }
+/// A loot bag: kill pile (kind 0) or world chest (kind 1) — the whole pile of
+/// looted items, mirrored from the server's LootBag.
+#[derive(Clone)]
+pub struct CBag { pub id: u32, pub zone: u32, pub x: f32, pub y: f32, pub kind: u8, pub items: Vec<CItem> }
 #[derive(Clone)]
 pub struct CQuest { pub key: String, pub status: u8, pub count: u32 }
 
@@ -216,6 +221,7 @@ pub struct Client {
     pub monsters: Vec<CMonster>,
     pub projs: Vec<(f32, f32, bool)>,
     pub ground: Vec<CGround>,
+    pub bags: Vec<CBag>,
     pub buildings: Vec<CBuilding>,
     // my character
     pub name: String,
@@ -314,7 +320,7 @@ pub struct Client {
     pub session_user: String,
     pub session_pass: String,
     // UI state
-    pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor
+    pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor 9 build 10 loot
     pub sel: i32,
     pub chat_lines: Vec<(u32, String)>, // color, text
     pub chat_buf: String,
@@ -348,6 +354,7 @@ impl Default for Client {
             monsters: Vec::new(),
             projs: Vec::new(),
             ground: Vec::new(),
+            bags: Vec::new(),
             buildings: Vec::new(),
             name: String::new(),
             cls: 0,
@@ -443,6 +450,7 @@ impl Client {
             monsters: Vec::new(),
             projs: Vec::new(),
             ground: Vec::new(),
+            bags: Vec::new(),
             buildings: Vec::new(),
             name: String::new(),
             cls: 0,
@@ -959,6 +967,15 @@ impl Client {
         self.send_raw(M_LOOT, &[]);
     }
 
+    /// Loot panel TAKE: collect one treasure bag's whole pile (bag id). The
+    /// server range-checks against the bag position and leaves refused items
+    /// in the bag when the inventory is full.
+    pub fn send_loot_bag(&mut self, bag_id: u32) {
+        let mut w = W::new();
+        w.u32(bag_id);
+        self.send_raw(M_LOOT_BAG, &w.b);
+    }
+
     /// RIDE cycle (touch button + M hotkey): on foot -> each mount in turn ->
     /// dismount. The server is the authority; the client only picks the next
     /// state from its own mirror and asks for it (M_MOUNT carries the id).
@@ -1242,6 +1259,7 @@ impl Client {
             self.portals.clear();
             self.npcs.clear();
             self.nodes.clear();
+            self.bags.clear();
         } else if sub == 1 {
             // Map chunk: 32 rows of per-tile biome/solid/deco. The header
             // (sub=0) already allocated biome/solid/deco for this zone.
@@ -1289,6 +1307,21 @@ impl Client {
                 let x = r.f32();
                 let y = r.f32();
                 self.npcs.push(CNpc { id, name, role, x, y });
+            }
+            // loot bags (full list — the zone bundle is the join snapshot)
+            let nb = r.u32() as usize;
+            for _ in 0..nb {
+                let id = r.u32();
+                let zone = r.u32();
+                let x = r.f32();
+                let y = r.f32();
+                let kind = r.u8();
+                let n_items = r.u16() as usize;
+                let mut items = Vec::with_capacity(n_items);
+                for _ in 0..n_items {
+                    items.push(CItem::from(&decode_item(&mut r)));
+                }
+                self.bags.push(CBag { id, zone, x, y, kind, items });
             }
         } else if sub == 3 {
             // Self data: pid, name, cls, level, xp, gold, tier, inventory,
@@ -1404,6 +1437,7 @@ impl Client {
                 boss: flags & 1 != 0,
                 enraged: flags & 2 != 0,
                 ranged: flags & 4 != 0,
+                humanoid: flags & 8 != 0,
                 target,
             });
         }
@@ -1437,6 +1471,26 @@ impl Client {
             let owner = r.u32();
             let hp = r.u16() as f32;
             self.buildings.push(CBuilding { x, y, kind, owner, hp });
+        }
+        // loot bags — dirty-flagged: 1 = a fresh full list follows (clear +
+        // repopulate), 0 = unchanged, keep the client's copy
+        let bags_dirty = r.u8() != 0;
+        if bags_dirty {
+            let n = r.u32() as usize;
+            self.bags.clear();
+            for _ in 0..n {
+                let id = r.u32();
+                let zone = r.u32();
+                let x = r.f32();
+                let y = r.f32();
+                let kind = r.u8();
+                let n_items = r.u16() as usize;
+                let mut items = Vec::with_capacity(n_items);
+                for _ in 0..n_items {
+                    items.push(CItem::from(&decode_item(&mut r)));
+                }
+                self.bags.push(CBag { id, zone, x, y, kind, items });
+            }
         }
     }
 
@@ -1487,6 +1541,15 @@ impl Client {
             E::Loot { x, y, name, rarity, count } => {
                 let c = *rarity_color(rarity);
                 self.fx.text(*x, *y - 8.0, &format!("+{} {}", count, name), c, false);
+            }
+            E::BagDrop { id, killer, x, y } => {
+                let _ = id;
+                self.fx.burst(*x, *y, 12, rgba(255, 215, 90, 255), 40.0, 0.6);
+                // the kill piled its drops into a loot bag — show the loot
+                // panel to the killer so the pile is visible and tappable
+                if *killer == self.me && self.scene == Scene::World {
+                    self.panel = 10;
+                }
             }
             E::LevelUp { id, level } => {
                 if *id == self.me {
@@ -1699,6 +1762,16 @@ impl Client {
                             let d = ((g.x - mp.x).powi(2) + (g.y - mp.y).powi(2)).sqrt();
                             if d < 2.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
                                 best = Some((d, 0)); // ground pickup = auto
+                                break;
+                            }
+                        }
+                    }
+                    // treasure nearby: RMB opens the loot panel for it
+                    for b in &self.bags {
+                        if b.zone == mp.zone {
+                            let d = ((b.x - mp.x).powi(2) + (b.y - mp.y).powi(2)).sqrt();
+                            if d < 2.5 {
+                                self.panel = 10;
                                 break;
                             }
                         }
@@ -1939,11 +2012,92 @@ mod tests {
     }
 
     #[test]
+    fn send_loot_bag_sends_the_bag_id() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.send_loot_bag(910);
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_LOOT_BAG);
+        assert_eq!(&f[0].1[..], &910u32.to_le_bytes()[..]);
+    }
+
+    #[test]
     fn toggles_without_a_character_send_nothing() {
         let mut c = Client::default();
         c.me = 0;
         c.toggle_mount();
         c.toggle_run();
         assert!(c.tx.is_empty());
+    }
+
+    /// the humanoid flag rides the monster flags byte (bit 3): the client
+    /// draws enemy NPCs as humanoids with the red bar + name label.
+    #[test]
+    fn ent_upd_decodes_the_humanoid_flag() {
+        let mut c = Client::default();
+        let mut w = W::new();
+        w.u32(0); // players count
+        w.u32(1); // monsters count
+        w.u32(9); // monster id
+        w.strf("foe_marauder", 24);
+        w.u32(0); // zone
+        w.f32(10.0); // x
+        w.f32(12.0); // y
+        w.u16(48); // hp
+        w.u16(48); // maxhp
+        w.u8(3); // level
+        w.u8(8); // size * 10
+        w.u8(8); // flags: humanoid (bit 3)
+        w.u32(0); // target
+        w.u32(0); // projectiles count
+        w.u32(0); // ground items count
+        w.u32(0); // buildings count
+        w.u8(0); // bags unchanged
+        c.apply_ent_upd(&w.b);
+        assert!(c.monsters[0].humanoid);
+        assert!(!c.monsters[0].boss);
+        assert!(!c.monsters[0].enraged);
+        assert!(!c.monsters[0].ranged);
+    }
+
+    /// RMB next to a kill pile opens the loot panel: a bot corpse's pile sits
+    /// at its feet, so right-clicking the corpse must surface the list.
+    #[test]
+    fn rmb_near_a_kill_pile_opens_the_loot_panel() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.scene = Scene::World;
+        c.panel = 0;
+        c.bags.push(CBag { id: 50, zone: 0, x: 1.0, y: 0.0, kind: 0, items: vec![] });
+        c.rmb_edge = true;
+        c.update(1.0 / 60.0);
+        assert_eq!(c.panel, 10, "RMB next to the pile must open the loot panel");
+    }
+
+    /// a dirty M_ENT_UPD bag section repopulates the client's bag list — a
+    /// fresh kill pile must reach the client without a zone change.
+    #[test]
+    fn ent_upd_dirty_bags_repopulate() {
+        let mut c = Client::default();
+        let mut w = W::new();
+        w.u32(0); // players
+        w.u32(0); // monsters
+        w.u32(0); // projectiles
+        w.u32(0); // ground items
+        w.u32(0); // buildings
+        w.u8(1); // bags dirty
+        w.u32(1); // one bag
+        w.u32(50); // id
+        w.u32(0); // zone
+        w.f32(1.0); // x
+        w.f32(0.0); // y
+        w.u8(0); // kind: kill pile
+        w.u16(1); // one item
+        lf_net::encode_item(&lf_rpg::item("wood"), &mut w);
+        c.apply_ent_upd(&w.b);
+        assert_eq!(c.bags.len(), 1);
+        assert_eq!(c.bags[0].id, 50);
+        assert_eq!(c.bags[0].items.len(), 1);
     }
 }

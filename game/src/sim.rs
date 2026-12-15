@@ -84,6 +84,7 @@ pub enum Action {
     SetRun(u8),              // 0/1: run toggle (doubles walking speed; a ridden
                              //   mount switches gait walk <-> gallop)
     Loot,                    // collect nearby ground drops (LOOT button / L)
+    LootBag(u32),            // take one treasure bag's whole pile (bag id)
     EditTile(u32, i32, i32, u8, u8, u8), // zone, x, y, biome, solid, deco
     EditNode(u32, i32, i32, u8),         // zone, x, y, ty (255 = remove)
     EditCamp(u32, i32, i32),             // zone (zone 0 only), x, y
@@ -283,6 +284,7 @@ pub struct Monster {
     pub special: SpecialKind,
     pub summon_key: String,
     pub boss: bool,
+    pub humanoid: bool,
     pub target: u32,
     pub atk_cd: f32,
     pub special_cd: f32,
@@ -307,6 +309,18 @@ pub struct GroundItem {
     pub item: Item,
     pub zone: u32,
     pub ttl: f32,
+}
+
+/// A looted treasure source: a kill pile (monster drops pooled into one bag)
+/// or a world chest. Items sit in `items`; lootable while non-empty.
+pub struct LootBag {
+    pub id: u32,
+    pub zone: u32,
+    pub x: f32,
+    pub y: f32,
+    pub kind: u8, // 0 kill pile 1 chest
+    pub ttl: f32,
+    pub items: Vec<Item>,
 }
 
 pub struct Proj {
@@ -390,6 +404,7 @@ pub struct WorldSim {
     pub monsters: Vec<Monster>,
     pub projs: Vec<Proj>,
     pub ground: Vec<GroundItem>,
+    pub bags: Vec<LootBag>,
     pub buildings: Vec<Building>,
     pub npcs: Vec<Npc>,
     pub auction: Vec<Listing>,
@@ -437,6 +452,7 @@ impl WorldSim {
             monsters: Vec::new(),
             projs: Vec::new(),
             ground: Vec::new(),
+            bags: Vec::new(),
             buildings: Vec::new(),
             npcs: Vec::new(),
             auction: Vec::new(),
@@ -473,6 +489,10 @@ impl WorldSim {
         for z in 0..ZONE_COUNT {
             sim.populate_zone(z as u32);
         }
+        // enemy NPCs — humanoid hostile packs scattered across the whole map
+        sim.spawn_enemy_npcs();
+        // lootable treasure chests (deterministic per world seed)
+        sim.gen_chests();
         // level editor persistence (per-zone delta store)
         if lf_db::available().is_some() {
             match crate::level::LevelStore::open(&sim.world_name, "aetheria_levels.sqlite") {
@@ -612,6 +632,89 @@ impl WorldSim {
         None
     }
 
+    /// Deterministic treasure chests — one per zone, placed on open ground away
+    /// from town/arena, filled from a tier-scaled loot pool (materials,
+    /// potions, rolled gear). Same seed -> same chests; they live until looted
+    /// or TTL-expired. Kill piles (monster drops pooled into one LootBag) are
+    /// the other source of treasure.
+    fn gen_chests(&mut self) {
+        const CHEST_TTL: f32 = 1800.0; // 30 min — chests outlive ground drops
+        for z in 0..ZONE_COUNT {
+            let zs = self.seed ^ (0xC4E5 ^ (z as u32).wrapping_mul(0x9E3779B1));
+            let mut rng = Rng::new(zs);
+            let tier: u32 = if z == 0 { 1 } else { (((z - 1) % 4) + 1) as u32 };
+            let mut spot = None;
+            for _ in 0..60 {
+                let map = &self.zones[z];
+                let tx = rng.range(2, (map.w - 2) as u32) as i32;
+                let ty = rng.range(2, (map.h - 2) as u32) as i32;
+                if map.solid_at(tx, ty) || map.deco_at(tx, ty) != D_NONE {
+                    continue;
+                }
+                if z == 0 {
+                    if let Some(t) = map.town.as_ref() {
+                        let t = *t;
+                        if dist2(tx as f32, ty as f32, t.cx as f32, t.cy as f32) < 400.0 {
+                            continue; // town ring
+                        }
+                        if dist2(tx as f32, ty as f32, t.arena_center.0 as f32, t.arena_center.1 as f32) < (t.arena_r as f32 + 6.0).powi(2) {
+                            continue;
+                        }
+                    }
+                }
+                spot = Some((tx, ty));
+                break;
+            }
+            let Some((tx, ty)) = spot else { continue };
+            let mut items = Vec::new();
+            let n = 3 + rng.range(0, 2); // 3..=5 stacks
+            for _ in 0..n {
+                let roll = rng.f32();
+                let it = if roll < 0.45 {
+                    // materials, tier-scaled pool
+                    let pool: [&str; 4] = match tier {
+                        1 => ["wood", "stone", "cloth", "herb"],
+                        2 => ["bone", "leather", "iron", "herb"],
+                        3 => ["iron", "leather", "bone", "gem"],
+                        _ => ["iron", "gem", "leather", "enchant_crystal"],
+                    };
+                    let k = pool[rng.range(0, (pool.len() - 1) as u32) as usize];
+                    let mut mit = item(k);
+                    mit.count = 1 + rng.range(0, 2);
+                    mit
+                } else if roll < 0.70 {
+                    // potions
+                    let k = if rng.f32() < 0.5 { "potion_hp1" } else { "potion_mp1" };
+                    let mut pit = item(k);
+                    pit.count = 1 + rng.range(0, 1);
+                    pit
+                } else {
+                    // gear: rolled by chest tier
+                    let keys: [&str; 5] = match tier {
+                        1 => ["sword_wood", "dagger_wood", "bow_wood", "staff_wood", "vest_leather"],
+                        2 => ["sword_iron", "dagger_steel", "bow_hunt", "staff_arcane", "mail_iron"],
+                        3 => ["sword_runed", "dagger_shadow", "bow_wind", "staff_ember", "plate_runed"],
+                        _ => ["sword_dragon", "sword_undying", "bow_wind", "staff_ember", "armor_dragon"],
+                    };
+                    let k = keys[rng.range(0, (keys.len() - 1) as u32) as usize];
+                    let rar = roll_rarity(tier, &mut rng);
+                    rolled_item(k, tier, rar, &mut rng)
+                };
+                items.push(it);
+            }
+            self.bags.push(LootBag {
+                id: self.next_id,
+                zone: z as u32,
+                x: tx as f32 + 0.5,
+                y: ty as f32 + 0.5,
+                kind: 1,
+                ttl: CHEST_TTL,
+                items,
+            });
+            self.next_id += 1;
+        }
+    }
+
     // ------------------------------------------------------------------
     // Spawn
     // ------------------------------------------------------------------
@@ -676,20 +779,27 @@ impl WorldSim {
     /// (re)compute player derived stats after gear/level change
     pub fn refresh_stats(&mut self, pid: u32) {
         if let Some(p) = self.player_mut(pid) {
-            let st = player_stats(p.cls, p.level, &p.eq);
-            let ratio = if st.maxhp > 0.0 { p.hp / p.maxhp } else { 1.0 };
-            let mpr = if st.maxmp > 0.0 { p.mp / p.maxmp } else { 1.0 };
-            p.maxhp = st.maxhp;
-            p.maxmp = st.maxmp;
-            p.hp = (st.maxhp * ratio).min(st.maxhp);
-            p.mp = (st.maxmp * mpr).min(st.maxmp);
-            p.atk = st.atk;
-            p.def = st.def;
-            p.crit = st.crit;
-            p.dodge = st.dodge;
-            p.spd = st.spd;
-            p.rge = st.rge;
+            Self::refresh_stats_rec(p);
         }
+    }
+
+    /// record-based refresh_stats — the acting player may be temporarily out of
+    /// self.players (with_player swap_remove during exec_action), so the
+    /// pid-based player_mut lookup can miss it. Takes the record directly.
+    fn refresh_stats_rec(p: &mut Player) {
+        let st = player_stats(p.cls, p.level, &p.eq);
+        let ratio = if st.maxhp > 0.0 { p.hp / p.maxhp } else { 1.0 };
+        let mpr = if st.maxmp > 0.0 { p.mp / p.maxmp } else { 1.0 };
+        p.maxhp = st.maxhp;
+        p.maxmp = st.maxmp;
+        p.hp = (st.maxhp * ratio).min(st.maxhp);
+        p.mp = (st.maxmp * mpr).min(st.maxmp);
+        p.atk = st.atk;
+        p.def = st.def;
+        p.crit = st.crit;
+        p.dodge = st.dodge;
+        p.spd = st.spd;
+        p.rge = st.rge;
     }
 
     pub fn give_xp(&mut self, pid: u32, amount: u32) {
@@ -718,6 +828,28 @@ impl WorldSim {
                 p.mp = p.maxmp;
             }
             self.ev(SimEvent::LevelUp { id: pid, level: nl });
+        }
+    }
+
+    /// record-based give_xp — same as give_xp but mutates the Player record
+    /// directly instead of looking it up by pid. kill_monster uses this when
+    /// the killer was moved out of self.players by with_player (exec_action),
+    /// so player_mut(pid) would miss the acting player.
+    fn give_xp_rec(&mut self, p: &mut Player, amount: u32) {
+        let rate = tier_perks(p.tier).xp_rate;
+        p.xp += ((amount as f32) * rate).round() as u32;
+        loop {
+            if p.level >= 50 || p.xp < xp_to_next(p.level) {
+                break;
+            }
+            let need = xp_to_next(p.level);
+            let nl = p.level + 1;
+            p.xp -= need;
+            p.level = nl;
+            Self::refresh_stats_rec(p);
+            p.hp = p.maxhp;
+            p.mp = p.maxmp;
+            self.ev(SimEvent::LevelUp { id: p.id, level: nl });
         }
     }
 
@@ -764,6 +896,7 @@ impl WorldSim {
             special: md.special,
             summon_key: md.summon_key.to_string(),
             boss: md.boss,
+            humanoid: md.humanoid,
             target: 0,
             atk_cd: 0.5,
             special_cd: 5.0,
@@ -802,6 +935,56 @@ impl WorldSim {
             let ent = ((zone - 1) / 4) as usize;
             let (cx, cy) = self.zone_center(zone);
             self.spawn_monster(zone, DUNGEON_BOSSES[ent % DUNGEON_BOSSES.len()], cx, cy, depth);
+        }
+    }
+
+    /// Enemy NPCs — humanoid hostiles (red bar, name label, carried gear
+    /// inventory) placed across the whole map: a pack per zone, scaled by
+    /// dungeon depth. They fight like monsters (aggro, chase, melee/bolt),
+    /// respawn at their spawn tile, and drop their whole inventory into a loot
+    /// pile for whoever kills them.
+    fn spawn_enemy_npcs(&mut self) {
+        for z in 0..ZONE_COUNT {
+            let z = z as u32;
+            let depth = if z == 0 { 0.0 } else { ((z - 1) % 4) as f32 };
+            let n = if z == 0 { self.rng.range(20, 33) } else { self.rng.range(7, 13) };
+            for _ in 0..n {
+                let key = self.enemy_npc_key(z, depth);
+                if let Some((x, y)) = self.random_open_tile(z, 0.0, 0.0, 0.0) {
+                    self.spawn_monster(z, key, x, y, depth);
+                }
+            }
+        }
+    }
+
+    /// which enemy NPC walks a zone: overworld runs the tier 1-2 packs, shallow
+    /// dungeon floors mix in soldiers, deep floors send knights and reapers
+    fn enemy_npc_key(&mut self, zone: u32, depth: f32) -> &'static str {
+        let roll = self.rng.range(0, 100);
+        if zone == 0 {
+            if roll < 40 {
+                "foe_marauder"
+            } else if roll < 70 {
+                "foe_archer"
+            } else {
+                "foe_soldier"
+            }
+        } else if depth <= 1.0 {
+            if roll < 50 {
+                "foe_soldier"
+            } else if roll < 70 {
+                "foe_marauder"
+            } else {
+                "foe_archer"
+            }
+        } else {
+            if roll < 45 {
+                "foe_knight"
+            } else if roll < 75 {
+                "foe_reaper"
+            } else {
+                "foe_soldier"
+            }
         }
     }
 
@@ -995,6 +1178,7 @@ impl WorldSim {
             Action::SetMount(id) => self.do_set_mount(i, id),
             Action::SetRun(v) => self.do_set_run(i, v),
             Action::Loot => self.with_player(i, |sim, p| sim.do_loot(p)),
+            Action::LootBag(id) => self.with_player(i, |sim, p| sim.do_loot_bag(p, id)),
             Action::EditTile(zone, x, y, biome, solid, deco) => {
                 let gm = self.players[i].gm;
                 crate::level::edit_tile(self, gm, zone, x, y, biome, solid, deco);
@@ -1369,7 +1553,7 @@ impl WorldSim {
     }
 
     /// apply a hit from player to monster
-    fn hit_monster(&mut self, p: &Player, mid: u32, mult: f32, knock: f32, stun: f32, kind: u8, _src: u8) {
+    fn hit_monster(&mut self, p: &mut Player, mid: u32, mult: f32, knock: f32, stun: f32, kind: u8, _src: u8) {
         let (mdef, msize) = match self.monster(mid) {
             Some(m) => (m.def, m.size),
             None => return,
@@ -1401,7 +1585,7 @@ impl WorldSim {
         }
         self.ev(SimEvent::Damage { src: p.id, dst: mid, amount: res.dmg as u32, crit: res.crit, kind });
         if self.monster(mid).map(|m| m.hp <= 0.0).unwrap_or(false) {
-            self.kill_monster(mid, p.id);
+            self.kill_monster(p, mid);
         }
     }
 
@@ -1409,7 +1593,8 @@ impl WorldSim {
         self.monsters.iter_mut().find(|m| m.id == id)
     }
 
-    fn kill_monster(&mut self, mid: u32, killer: u32) {
+    fn kill_monster(&mut self, p: &mut Player, mid: u32) {
+        let killer = p.id;
         let m = match self.monster(mid) {
             Some(m) => m.clone(),
             None => return,
@@ -1429,14 +1614,19 @@ impl WorldSim {
             mm.respawn_t = if m.boss { BOSS_RESPAWN } else { MON_RESPAWN };
             mm.target = 0;
         }
-        let (klevel, kparty, ktier) = match self.player(killer) {
-            Some(p) => (p.level, p.party, p.tier),
-            None => return,
-        };
+        let (klevel, kparty, ktier) = (p.level, p.party, p.tier);
         // xp (with party share)
         let depth = if m.zone == 0 { 0.0 } else { ((m.zone - 1) % 4) as f32 };
         let base_xp = xp_for_kill(md, depth) + (m.level.saturating_sub(klevel)) * 2;
-        self.give_xp(killer, base_xp);
+        // the killer's record may be temporarily out of self.players (with_player
+        // swap_remove during exec_action). If it's still in players, use the
+        // pid-based give_xp; otherwise p IS the real record — mutate it directly.
+        let in_players = self.players.iter().any(|x| x.id == p.id);
+        if in_players {
+            self.give_xp(p.id, base_xp);
+        } else {
+            self.give_xp_rec(p, base_xp);
+        }
         if kparty != 0 {
             let mates: Vec<u32> = self.players.iter()
                 .filter(|q| q.id != killer && q.party == kparty && q.zone == m.zone && !q.dead && dist(q.x, q.y, m.x, m.y) < 15.0)
@@ -1448,10 +1638,17 @@ impl WorldSim {
         }
         // gold (tier gold rate)
         let gold = ((md.gold.0 + self.rng.range(0, (md.gold.1 - md.gold.0).max(1)) as u32) as f32 * (1.0 + depth * 0.3)) * tier_perks(ktier).gold_rate;
-        if let Some(kp2) = self.player_mut(killer) {
-            kp2.gold += gold.round() as u32;
+        if in_players {
+            if let Some(kp2) = self.player_mut(p.id) {
+                kp2.gold += gold.round() as u32;
+            }
+        } else {
+            p.gold += gold.round() as u32;
         }
-        // drops
+        // drops: rolled once, then pooled into a single kill-pile LootBag
+        // instead of one ground item per drop. No bag is created when every
+        // drop failed its chance roll.
+        let mut pile: Vec<Item> = Vec::new();
         for d in md.drops {
             if self.rng.f32() < d.chance {
                 let cnt = d.cnt.0 + self.rng.range(0, (d.cnt.1 - d.cnt.0).max(1)) as u32;
@@ -1463,13 +1660,28 @@ impl WorldSim {
                     it.count = cnt;
                     it
                 };
-                let it2 = it;
-                let (lname, lrar, lcnt) = (it2.name.clone(), it2.rarity, it2.count);
-                let jx = m.x + (self.rng.f32() - 0.5) * 1.5;
-                let jy = m.y + (self.rng.f32() - 0.5) * 1.5;
-                self.ground.push(GroundItem { x: jx, y: jy, item: it2, zone: m.zone, ttl: GROUND_TTL });
-                self.ev(SimEvent::Loot { x: jx, y: jy, name: lname, rarity: lrar, count: lcnt });
+                pile.push(it);
             }
+        }
+        if !pile.is_empty() {
+            let jx = m.x + (self.rng.f32() - 0.5) * 1.5;
+            let jy = m.y + (self.rng.f32() - 0.5) * 1.5;
+            // one floating name per pile: the best-rarity item in it
+            let mut lname = String::new();
+            let mut lrar = 0u32;
+            let mut lcnt = 0u32;
+            for it in &pile {
+                if it.rarity >= lrar {
+                    lrar = it.rarity;
+                    lname = it.name.clone();
+                    lcnt = it.count;
+                }
+            }
+            let bid = self.next_id;
+            self.next_id += 1;
+            self.bags.push(LootBag { id: bid, zone: m.zone, x: jx, y: jy, kind: 0, ttl: GROUND_TTL, items: pile });
+            self.ev(SimEvent::Loot { x: jx, y: jy, name: lname, rarity: lrar, count: lcnt });
+            self.ev(SimEvent::BagDrop { id: bid, killer, x: jx, y: jy });
         }
         // quest progress
         crate::sim_quest::on_kill(self, killer, &m.key);
@@ -1547,46 +1759,120 @@ impl WorldSim {
         }
     }
 
-    /// LOOT (button / L hotkey): sweep the ground drops around the player into
-    /// the inventory — dead-monster loot and dropped items, nearest first. The
-    /// walk-over pickup only covers the tiny tier radius; this reaches LOOT_R.
+    /// LOOT (button / L hotkey): sweep the ground drops and treasure bags
+    /// around the player into the inventory — dead-monster piles, dropped items
+    /// and chests, nearest first. The walk-over pickup only covers the tiny tier
+    /// radius; this reaches LOOT_R. A bag yields its whole pile (every item that
+    /// fits); ground drops are taken one by one.
     fn do_loot(&mut self, p: &mut Player) {
         const LOOT_R: f32 = 2.5;
-        let mut cands: Vec<(f32, usize)> = self
+        let mut cands: Vec<(f32, usize, usize)> = self
             .ground
             .iter()
             .enumerate()
             .filter(|(_, g)| g.zone == p.zone)
-            .map(|(gi, g)| (dist(g.x, g.y, p.x, p.y), gi))
-            .filter(|(d, _)| *d <= LOOT_R)
+            .map(|(gi, g)| (dist(g.x, g.y, p.x, p.y), gi, 0usize))
+            .chain(
+                self.bags
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.zone == p.zone)
+                    .map(|(bi, b)| (dist(b.x, b.y, p.x, p.y), bi, 1usize)),
+            )
+            .filter(|(d, _, _)| *d <= LOOT_R)
             .collect();
         if cands.is_empty() {
             self.ev(SimEvent::System { text: "Nothing to loot nearby.".into() });
             return;
         }
         cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut taken: Vec<usize> = Vec::new();
+        let mut taken_g: Vec<usize> = Vec::new();
         let mut blocked = false;
-        for (_, gi) in cands {
-            // give_item enforces the inventory cap (stacking slots accept
-            // overflow); a refusal means the drop stays where it is
-            let g = &self.ground[gi];
-            if WorldSim::give_item(p, &g.item) {
-                let (gname, gcount, grarity, gkey) = (g.item.name.clone(), g.item.count, g.item.rarity, g.item.key.clone());
-                taken.push(gi);
-                self.ev(SimEvent::Pickup { id: p.id, name: gname, count: gcount, rarity: grarity });
-                crate::sim_quest::on_pickup(self, p.id, &gkey);
+        let mut emptied: Vec<u32> = Vec::new();
+        for (_, idx, kind) in cands {
+            if kind == 0 {
+                // give_item enforces the inventory cap (stacking slots accept
+                // overflow); a refusal means the drop stays where it is
+                let g = &self.ground[idx];
+                if WorldSim::give_item(p, &g.item) {
+                    let (gname, gcount, grarity, gkey) = (g.item.name.clone(), g.item.count, g.item.rarity, g.item.key.clone());
+                    taken_g.push(idx);
+                    self.ev(SimEvent::Pickup { id: p.id, name: gname, count: gcount, rarity: grarity });
+                    crate::sim_quest::on_pickup(self, p.id, &gkey);
+                } else {
+                    blocked = true;
+                }
             } else {
-                blocked = true;
+                // treasure bag: take the whole pile, item by item, until the
+                // inventory refuses one — the rest stays in the bag
+                let mut left: Vec<Item> = Vec::new();
+                let n = self.bags[idx].items.len();
+                for i in 0..n {
+                    let it = self.bags[idx].items[i].clone();
+                    if WorldSim::give_item(p, &it) {
+                        let (bname, bcount, brarity, bkey) = (it.name.clone(), it.count, it.rarity, it.key.clone());
+                        self.ev(SimEvent::Pickup { id: p.id, name: bname, count: bcount, rarity: brarity });
+                        crate::sim_quest::on_pickup(self, p.id, &bkey);
+                    } else {
+                        left.push(it);
+                        blocked = true;
+                    }
+                }
+                self.bags[idx].items = left;
+                if self.bags[idx].items.is_empty() {
+                    emptied.push(self.bags[idx].id);
+                }
             }
         }
         if blocked {
             self.ev(SimEvent::System { text: "Inventory full — drops stay on the ground.".into() });
         }
-        // remove the taken drops, highest index first so earlier indices hold
-        taken.sort_unstable();
-        for gi in taken.into_iter().rev() {
+        // remove the taken ground drops; emptied treasure bags go, bags with
+        // leftovers stay (the pile shrank)
+        taken_g.sort_unstable();
+        for gi in taken_g.into_iter().rev() {
             self.ground.remove(gi);
+        }
+        self.bags.retain(|b| !emptied.contains(&b.id));
+    }
+
+    /// M_LOOT_BAG (loot panel TAKE): take one treasure bag's whole pile.
+    /// Range-checked against the bag position; a full inventory leaves the
+    /// refused items in the bag.
+    fn do_loot_bag(&mut self, p: &mut Player, bag_id: u32) {
+        const LOOT_R: f32 = 2.5;
+        let bi = match self.bags.iter().position(|b| b.id == bag_id) {
+            Some(bi) => bi,
+            None => {
+                self.ev(SimEvent::System { text: "No such treasure.".into() });
+                return;
+            }
+        };
+        if self.bags[bi].zone != p.zone || dist(self.bags[bi].x, self.bags[bi].y, p.x, p.y) > LOOT_R {
+            self.ev(SimEvent::System { text: "Too far away — walk closer to the treasure.".into() });
+            return;
+        }
+        let mut blocked = false;
+        let mut left: Vec<Item> = Vec::new();
+        let n = self.bags[bi].items.len();
+        for i in 0..n {
+            let it = self.bags[bi].items[i].clone();
+            if WorldSim::give_item(p, &it) {
+                let (bname, bcount, brarity, bkey) = (it.name.clone(), it.count, it.rarity, it.key.clone());
+                self.ev(SimEvent::Pickup { id: p.id, name: bname, count: bcount, rarity: brarity });
+                crate::sim_quest::on_pickup(self, p.id, &bkey);
+            } else {
+                left.push(it);
+                blocked = true;
+            }
+        }
+        self.bags[bi].items = left;
+        if blocked {
+            self.ev(SimEvent::System { text: "Inventory full — the rest stays in the chest.".into() });
+        }
+        if self.bags[bi].items.is_empty() {
+            let bid = self.bags[bi].id;
+            self.bags.retain(|b| b.id != bid);
         }
     }
 
@@ -1636,15 +1922,19 @@ impl WorldSim {
                 } else {
                     let hit_mid = self.monsters.iter().find(|m| m.zone == pr.zone && m.hp > 0.0 && dist(m.x, m.y, pr.x, pr.y) < 0.5 + m.size * 0.5).map(|m| m.id);
                     if let Some(hid) = hit_mid {
-                        // hit monster — find the owner player for the hook
+                        // hit monster — find the owner player for the hook.
+                        // op is a clone (borrow checker: hit_monster needs &mut
+                        // self); kill_monster's in_players check routes xp/gold
+                        // through player_mut to the real record.
                         if let Some(op) = self.player(pr.owner).cloned() {
+                            let mut op = op;
                             if pr.aoe > 0.0 {
                                 let targets: Vec<u32> = self.monsters.iter().filter(|m2| m2.zone == pr.zone && m2.hp > 0.0 && dist(m2.x, m2.y, pr.x, pr.y) <= pr.aoe).map(|m2| m2.id).collect();
                                 for tid in targets {
-                                    self.hit_monster(&op, tid, pr.mult, 0.0, 0.0, 0, 5);
+                                    self.hit_monster(&mut op, tid, pr.mult, 0.0, 0.0, 0, 5);
                                 }
                             } else {
-                                self.hit_monster(&op, hid, pr.mult, 0.0, 0.0, 0, 5);
+                                self.hit_monster(&mut op, hid, pr.mult, 0.0, 0.0, 0, 5);
                             }
                         }
                         dead = true;
@@ -1658,7 +1948,8 @@ impl WorldSim {
         self.projs = alive;
     }
 
-    fn kill_player(&mut self, pid: u32, killer: u32) {
+    pub fn kill_player(&mut self, pid: u32, killer: u32) {
+        let mut corpse: Option<(u32, f32, f32, Vec<Item>)> = None;
         if let Some(p) = self.player_mut(pid) {
             if p.dead {
                 return;
@@ -1667,9 +1958,33 @@ impl WorldSim {
             p.respawn_t = tier_perks(p.tier).respawn;
             p.open_npc = 0;
             p.trade = None;
-            self.ev(SimEvent::Death { id: pid });
+            // AI-NPC corpse: a bot's carried inventory + equipped gear drops
+            // into a loot pile at its feet for whoever kills it — the same
+            // kill-pile path as monster drops (no new container). The bot
+            // respawns empty-handed.
+            if p.bot.is_some() {
+                let mut items = std::mem::take(&mut p.inv);
+                for e in p.eq.iter_mut() {
+                    if let Some(it) = e.take() {
+                        items.push(it);
+                    }
+                }
+                if !items.is_empty() {
+                    corpse = Some((p.zone, p.x, p.y, items));
+                }
+            }
         }
-        let _ = killer;
+        self.ev(SimEvent::Death { id: pid });
+        let drop_gear = corpse.is_some();
+        if let Some((zone, x, y, items)) = corpse {
+            let bid = self.next_id;
+            self.bags.push(LootBag { id: bid, zone, x, y, kind: 0, ttl: GROUND_TTL, items });
+            self.next_id += 1;
+            self.ev(SimEvent::BagDrop { id: bid, killer, x, y });
+        }
+        if drop_gear {
+            self.refresh_stats(pid);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1709,9 +2024,15 @@ impl WorldSim {
                 }
                 if let Some(mm) = self.monster(mid) {
                     if mm.hp <= 0.0 {
-                        // poison kill: credit the last hitter if we have one
+                        // poison kill: credit the last hitter if we have one.
+                        // Resolve the killer's record (clone — the real record
+                        // stays in players, so kill_monster's in_players check
+                        // routes xp/gold through player_mut to it).
                         let killer = mm.target;
-                        self.kill_monster(mid, killer);
+                        if let Some(kp) = self.player(killer).cloned() {
+                            let mut kp = kp;
+                            self.kill_monster(&mut kp, mid);
+                        }
                         continue;
                     }
                 }
@@ -2060,6 +2381,11 @@ impl WorldSim {
         self.ground.retain_mut(|g| {
             g.ttl -= DT;
             g.ttl > 0.0
+        });
+        // bag ttl (kill piles expire like ground drops; chests are long-lived)
+        self.bags.retain_mut(|b| {
+            b.ttl -= DT;
+            b.ttl > 0.0
         });
     }
 
@@ -2612,5 +2938,149 @@ mod tests {
             matches!(evs.last(), Some(SimEvent::System { text }) if text == "Nothing to loot nearby."),
             "events: {evs:?}"
         );
+    }
+
+    /// kill piles: monster drops pool into ONE LootBag instead of scattering
+    /// ground items — a guaranteed-drop boss (chance 1.0 entries) must leave
+    /// the ground empty and a non-empty pile behind.
+    #[test]
+    fn kill_pools_drops_into_one_bag() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        let mid = sim.spawn_monster(zone, "boss_gromlok", px + 1.0, py, 0.0);
+        sim.drain_events();
+        for _ in 0..6 {
+            if sim.monster(mid).map(|m| m.hp <= 0.0).unwrap_or(true) {
+                break;
+            }
+            let mut op = sim.player(pid).cloned().unwrap();
+            sim.hit_monster(&mut op, mid, 99.0, 0.0, 0.0, 0, 5);
+        }
+        assert!(sim.ground.is_empty(), "drops must pool into a bag, not the ground");
+        let piles = sim.bags.iter().filter(|b| b.zone == zone && b.kind == 0).collect::<Vec<_>>();
+        assert!(!piles.is_empty(), "the kill must leave a pile");
+        assert!(piles.iter().all(|b| !b.items.is_empty()), "no empty piles");
+    }
+
+    /// world gen: every zone gets its deterministic treasure chest
+    #[test]
+    fn gen_chests_places_one_chest_per_zone() {
+        let sim = rider_sim().0;
+        let chests = sim.bags.iter().filter(|b| b.kind == 1).count();
+        assert_eq!(chests, ZONE_COUNT as usize);
+    }
+
+    /// LOOT sweeps nearby treasure bags too — a whole pile per bag, the emptied
+    /// bag removed; the far bag stays.
+    #[test]
+    fn do_loot_sweeps_nearby_bags_too() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        sim.bags.push(LootBag { id: 900, zone, x: px + 1.0, y: py, kind: 0, ttl: GROUND_TTL, items: vec![item("wood"), item("stone")] });
+        sim.bags.push(LootBag { id: 901, zone, x: px + 10.0, y: py, kind: 1, ttl: GROUND_TTL, items: vec![item("iron")] });
+        sim.drain_events();
+        let i = sim.players.iter().position(|p| p.id == pid).unwrap();
+        sim.with_player(i, |sim, p| sim.do_loot(p));
+        let p = sim.player(pid).unwrap();
+        assert!(p.inv.iter().any(|it| it.key == "wood"), "pile item 1 missing");
+        assert!(p.inv.iter().any(|it| it.key == "stone"), "pile item 2 missing");
+        assert!(sim.bags.iter().all(|b| b.id != 900), "emptied bag 900 must go");
+        assert!(sim.bags.iter().any(|b| b.id == 901), "far bag 901 must stay");
+    }
+
+    /// M_LOOT_BAG takes one bag's whole pile; an emptied bag is removed.
+    #[test]
+    fn do_loot_bag_takes_the_whole_pile() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        sim.bags.push(LootBag { id: 910, zone, x: px, y: py, kind: 1, ttl: GROUND_TTL, items: vec![item("iron"), item("gem")] });
+        sim.drain_events();
+        let i = sim.players.iter().position(|p| p.id == pid).unwrap();
+        sim.with_player(i, |sim, p| sim.do_loot_bag(p, 910));
+        let p = sim.player(pid).unwrap();
+        assert!(p.inv.iter().any(|it| it.key == "iron"));
+        assert!(p.inv.iter().any(|it| it.key == "gem"));
+        assert!(sim.bags.iter().all(|b| b.id != 910), "emptied bag is removed");
+    }
+
+    /// enemy NPCs: humanoid hostiles spawn across the whole map — every zone
+    /// carries at least one pack, the overworld the biggest.
+    #[test]
+    fn enemy_npcs_spawn_across_the_map() {
+        let sim = rider_sim().0;
+        for z in 0..sim.zones.len() {
+            let foes = sim.monsters.iter().filter(|m| m.zone == z as u32 && m.humanoid).count();
+            assert!(foes > 0, "zone {z} has no enemy NPCs");
+        }
+        let over = sim.monsters.iter().filter(|m| m.zone == 0 && m.humanoid).count();
+        assert!(over >= 10, "overworld enemy NPCs: {over}");
+    }
+
+    /// killing an enemy NPC drops the inventory it carries (gear + potions,
+    /// 100% rolls) into a loot pile for the killer.
+    #[test]
+    fn enemy_npc_kill_drops_their_inventory() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        let mid = sim.spawn_monster(zone, "foe_marauder", px + 1.0, py, 0.0);
+        assert!(sim.monster(mid).unwrap().humanoid);
+        sim.drain_events();
+        for _ in 0..6 {
+            if sim.monster(mid).map(|m| m.hp <= 0.0).unwrap_or(true) {
+                break;
+            }
+            let mut op = sim.player(pid).cloned().unwrap();
+            sim.hit_monster(&mut op, mid, 99.0, 0.0, 0.0, 0, 5);
+        }
+        let piles = sim.bags.iter().filter(|b| b.zone == zone && b.kind == 0).collect::<Vec<_>>();
+        assert!(!piles.is_empty(), "the kill must leave a pile");
+        let bag = piles.into_iter().find(|b| !b.items.is_empty()).unwrap();
+        assert!(bag.items.iter().any(|i| i.key == "sword_wood"), "gear inventory missing: {:?}", bag.items);
+        assert!(bag.items.iter().any(|i| i.key == "potion_hp1"), "potion inventory missing: {:?}", bag.items);
+    }
+
+    /// AI-NPC corpse: killing a bot drops its carried inventory + equipped
+    /// gear into a loot pile at its feet — the killer loots it; the bot
+    /// respawns empty-handed.
+    #[test]
+    fn bot_corpse_drops_their_inventory() {
+        let (mut sim, pid) = rider_sim();
+        let (px, py, zone) = {
+            let p = sim.player(pid).unwrap();
+            (p.x, p.y, p.zone)
+        };
+        let bid = sim.spawn_player("lootbot".into(), 0, 1, 0, None);
+        let brain = crate::sim_bot::BotBrain::new(0, &mut sim.rng);
+        {
+            let p = sim.player_mut(bid).unwrap();
+            p.x = px + 1.0;
+            p.y = py;
+            p.bot = Some(brain);
+            p.inv.push(item("potion_hp1"));
+            p.eq[0] = Some(item("sword_iron"));
+        }
+        sim.drain_events();
+        sim.kill_player(bid, pid);
+        let piles = sim.bags.iter().filter(|b| b.zone == zone && b.kind == 0).collect::<Vec<_>>();
+        assert!(!piles.is_empty(), "the kill must leave a pile");
+        let bag = piles.into_iter().find(|b| !b.items.is_empty()).unwrap();
+        assert!(bag.items.iter().any(|i| i.key == "potion_hp1"), "carried item missing: {:?}", bag.items);
+        assert!(bag.items.iter().any(|i| i.key == "sword_iron"), "equipped gear missing: {:?}", bag.items);
+        // the bot respawns empty-handed
+        let p = sim.player(bid).unwrap();
+        assert!(p.inv.is_empty(), "the bot kept its inventory");
+        assert!(p.eq.iter().all(|e| e.is_none()), "the bot kept its gear");
     }
 }

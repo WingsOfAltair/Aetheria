@@ -60,6 +60,7 @@ pub const M_MOUNT: u16 = 50; // c->s (u8 mount id: 0 = dismount, 1.. = MOUNTS id
 pub const M_RUN: u16 = 51; // c->s (u8 0/1: run toggle — doubles walking speed on
                            // foot; while ridden it switches the mount's gait)
 pub const M_LOOT: u16 = 52; // c->s (collect nearby ground drops; empty payload)
+pub const M_LOOT_BAG: u16 = 53; // c->s (take one treasure bag's whole pile; u32 bag id)
 
 // Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
 pub const AUTH_OK: u8 = 0; // signed in

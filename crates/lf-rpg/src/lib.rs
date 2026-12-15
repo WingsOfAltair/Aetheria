@@ -449,6 +449,9 @@ pub struct MonsterDef {
     pub special: SpecialKind,
     pub summon_key: &'static str,
     pub boss: bool,
+    /// enemy NPC: a humanoid hostile (red bar, name label, gear inventory in
+    /// `drops`, humanoid sprite) instead of a blob monster
+    pub humanoid: bool,
     pub drops: &'static [Drop],
 }
 

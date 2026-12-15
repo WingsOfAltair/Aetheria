@@ -7,6 +7,7 @@ pub enum SimEvent {
     Damage { src: u32, dst: u32, amount: u32, crit: bool, kind: u8 },
     Kill { mon: u32, key: String, killer: u32, gold: u32, xp: u32 },
     Loot { x: f32, y: f32, name: String, rarity: u32, count: u32 },
+    BagDrop { id: u32, killer: u32, x: f32, y: f32 }, // a loot bag (kill pile / chest) exists
     LevelUp { id: u32, level: u32 },
     Chat { from: u32, text: String },
     System { text: String },
@@ -76,6 +77,7 @@ pub const EV_NODEDEP: u16 = 32;
 pub const EV_NODERESP: u16 = 33;
 pub const EV_BUFF: u16 = 34;
 pub const EV_WARN: u16 = 35;
+pub const EV_BAGDROP: u16 = 36;
 
 impl SimEvent {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -110,6 +112,13 @@ impl SimEvent {
                 a = *rarity;
                 b = *count;
                 s1 = name.clone();
+            }
+            SimEvent::BagDrop { id, killer, x: bx, y: by } => {
+                code = EV_BAGDROP;
+                a = *id;
+                b = *killer;
+                x = *bx;
+                y = *by;
             }
             SimEvent::LevelUp { id, level } => { code = EV_LEVELUP; a = *id; b = *level; }
             SimEvent::Chat { from, text } => { code = EV_CHAT; a = *from; s1 = text.clone(); }
@@ -247,6 +256,7 @@ impl SimEvent {
             EV_DAMAGE => SimEvent::Damage { src: a, dst: bb, amount: c & 0x7FFFFFFF, crit: c >> 31 != 0, kind: x as u8 },
             EV_KILL => SimEvent::Kill { mon: a, key: s1, killer: bb, gold: c, xp: x as u32 },
             EV_LOOT => SimEvent::Loot { x, y, name: s1, rarity: a, count: bb },
+            EV_BAGDROP => SimEvent::BagDrop { id: a, killer: bb, x, y },
             EV_LEVELUP => SimEvent::LevelUp { id: a, level: bb },
             EV_CHAT => SimEvent::Chat { from: a, text: s1 },
             EV_SYSTEM => SimEvent::System { text: s1 },

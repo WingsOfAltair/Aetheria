@@ -129,68 +129,96 @@ pub const ITEM_COUNT: usize = ITEMS.len();
 pub const MONSTERS: &[MonsterDef] = &[
     MonsterDef {
         key: "slime", name: "Slime", tier: 1, hp: 26.0, atk: 5.0, def: 1.0, spd: 1.4, rge: 1.3, aggro: 5.0,
-        xp: 8, gold: (1, 4), size: 0.55, ranged: false, special: SpecialKind::None, summon_key: "", boss: false,
+        xp: 8, gold: (1, 4), size: 0.55, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "slime_gel", chance: 0.6, cnt: (1, 2) }, Drop { key: "cloth", chance: 0.25, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "goblin", name: "Goblin", tier: 1, hp: 34.0, atk: 7.0, def: 2.0, spd: 2.4, rge: 1.5, aggro: 7.0,
-        xp: 12, gold: (2, 7), size: 0.7, ranged: false, special: SpecialKind::None, summon_key: "", boss: false,
+        xp: 12, gold: (2, 7), size: 0.7, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "cloth", chance: 0.5, cnt: (1, 2) }, Drop { key: "wood", chance: 0.3, cnt: (1, 2) }, Drop { key: "sword_wood", chance: 0.04, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "wolf", name: "Dire Wolf", tier: 2, hp: 52.0, atk: 10.0, def: 3.0, spd: 3.6, rge: 1.4, aggro: 9.0,
-        xp: 20, gold: (3, 9), size: 0.8, ranged: false, special: SpecialKind::Charge, summon_key: "", boss: false,
+        xp: 20, gold: (3, 9), size: 0.8, ranged: false, special: SpecialKind::Charge, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "wolf_pelt", chance: 0.55, cnt: (1, 2) }, Drop { key: "leather", chance: 0.4, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "skeleton", name: "Skeleton", tier: 2, hp: 60.0, atk: 11.0, def: 5.0, spd: 2.2, rge: 1.6, aggro: 8.0,
-        xp: 26, gold: (4, 11), size: 0.75, ranged: false, special: SpecialKind::None, summon_key: "", boss: false,
+        xp: 26, gold: (4, 11), size: 0.75, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "bone", chance: 0.6, cnt: (1, 3) }, Drop { key: "iron", chance: 0.2, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "scorpion", name: "Scorpion", tier: 2, hp: 58.0, atk: 12.0, def: 4.0, spd: 2.6, rge: 1.5, aggro: 6.5,
-        xp: 26, gold: (4, 10), size: 0.8, ranged: false, special: SpecialKind::None, summon_key: "", boss: false,
+        xp: 26, gold: (4, 10), size: 0.8, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "stone", chance: 0.5, cnt: (1, 2) }, Drop { key: "gem", chance: 0.08, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "bandit", name: "Bandit", tier: 2, hp: 64.0, atk: 12.0, def: 5.0, spd: 2.8, rge: 1.6, aggro: 8.0,
-        xp: 28, gold: (8, 20), size: 0.75, ranged: true, special: SpecialKind::Bolt, summon_key: "", boss: false,
+        xp: 28, gold: (8, 20), size: 0.75, ranged: true, special: SpecialKind::Bolt, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "cloth", chance: 0.5, cnt: (1, 2) }, Drop { key: "dagger_wood", chance: 0.03, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "wisp", name: "Frost Wisp", tier: 3, hp: 80.0, atk: 14.0, def: 4.0, spd: 3.0, rge: 7.0, aggro: 9.0,
-        xp: 40, gold: (6, 16), size: 0.7, ranged: true, special: SpecialKind::Bolt, summon_key: "", boss: false,
+        xp: 40, gold: (6, 16), size: 0.7, ranged: true, special: SpecialKind::Bolt, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "gem", chance: 0.18, cnt: (1, 2) }, Drop { key: "herb", chance: 0.35, cnt: (1, 2) }],
     },
     MonsterDef {
         key: "orc", name: "Orc Bruiser", tier: 3, hp: 120.0, atk: 17.0, def: 8.0, spd: 2.4, rge: 1.7, aggro: 8.0,
-        xp: 52, gold: (10, 26), size: 0.95, ranged: false, special: SpecialKind::Slam, summon_key: "", boss: false,
+        xp: 52, gold: (10, 26), size: 0.95, ranged: false, special: SpecialKind::Slam, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "iron", chance: 0.45, cnt: (1, 2) }, Drop { key: "bone", chance: 0.4, cnt: (1, 2) }],
     },
     MonsterDef {
         key: "wraith", name: "Wraith", tier: 3, hp: 95.0, atk: 18.0, def: 6.0, spd: 2.9, rge: 2.2, aggro: 9.0,
-        xp: 55, gold: (8, 22), size: 0.8, ranged: false, special: SpecialKind::Drain, summon_key: "", boss: false,
+        xp: 55, gold: (8, 22), size: 0.8, ranged: false, special: SpecialKind::Drain, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "enchant_crystal", chance: 0.1, cnt: (1, 1) }, Drop { key: "gem", chance: 0.3, cnt: (1, 2) }],
     },
     MonsterDef {
         key: "ogre", name: "Ogre", tier: 3, hp: 170.0, atk: 20.0, def: 9.0, spd: 2.0, rge: 1.9, aggro: 7.0,
-        xp: 66, gold: (12, 30), size: 1.15, ranged: false, special: SpecialKind::Charge, summon_key: "", boss: false,
+        xp: 66, gold: (12, 30), size: 1.15, ranged: false, special: SpecialKind::Charge, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "bone", chance: 0.5, cnt: (2, 3) }, Drop { key: "iron", chance: 0.3, cnt: (1, 2) }],
     },
     MonsterDef {
         key: "drake", name: "Sand Drake", tier: 4, hp: 210.0, atk: 24.0, def: 11.0, spd: 3.0, rge: 8.0, aggro: 10.0,
-        xp: 95, gold: (18, 45), size: 1.0, ranged: true, special: SpecialKind::Enrage, summon_key: "", boss: false,
+        xp: 95, gold: (18, 45), size: 1.0, ranged: true, special: SpecialKind::Enrage, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "gem", chance: 0.35, cnt: (1, 3) }, Drop { key: "enchant_crystal", chance: 0.12, cnt: (1, 1) }],
     },
     MonsterDef {
         key: "golem", name: "Stone Golem", tier: 4, hp: 300.0, atk: 22.0, def: 18.0, spd: 1.6, rge: 1.9, aggro: 7.0,
-        xp: 110, gold: (20, 50), size: 1.2, ranged: false, special: SpecialKind::Slam, summon_key: "", boss: false,
+        xp: 110, gold: (20, 50), size: 1.2, ranged: false, special: SpecialKind::Slam, summon_key: "", boss: false, humanoid: false,
         drops: &[Drop { key: "iron", chance: 0.55, cnt: (2, 3) }, Drop { key: "stone", chance: 0.6, cnt: (2, 4) }, Drop { key: "enchant_crystal", chance: 0.14, cnt: (1, 1) }],
+    },
+    // ---------------- ENEMY NPCS (humanoid hostiles: red bar, name label and
+    // a carried gear inventory — every drop is a 100% roll, so killing one
+    // drops its whole inventory into the loot pile for the killer)
+    MonsterDef {
+        key: "foe_marauder", name: "Marauder", tier: 1, hp: 48.0, atk: 9.0, def: 3.0, spd: 2.6, rge: 1.5, aggro: 8.0,
+        xp: 16, gold: (4, 12), size: 0.8, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: true,
+        drops: &[Drop { key: "sword_wood", chance: 1.0, cnt: (1, 1) }, Drop { key: "potion_hp1", chance: 1.0, cnt: (1, 2) }],
+    },
+    MonsterDef {
+        key: "foe_archer", name: "Mercenary", tier: 1, hp: 42.0, atk: 10.0, def: 2.0, spd: 2.4, rge: 6.0, aggro: 9.0,
+        xp: 18, gold: (5, 14), size: 0.78, ranged: true, special: SpecialKind::Bolt, summon_key: "", boss: false, humanoid: true,
+        drops: &[Drop { key: "bow_wood", chance: 1.0, cnt: (1, 1) }, Drop { key: "potion_hp1", chance: 1.0, cnt: (1, 2) }],
+    },
+    MonsterDef {
+        key: "foe_soldier", name: "Soldier", tier: 2, hp: 85.0, atk: 14.0, def: 6.0, spd: 2.6, rge: 1.6, aggro: 8.0,
+        xp: 30, gold: (8, 20), size: 0.85, ranged: false, special: SpecialKind::None, summon_key: "", boss: false, humanoid: true,
+        drops: &[Drop { key: "sword_iron", chance: 1.0, cnt: (1, 1) }, Drop { key: "potion_hp1", chance: 1.0, cnt: (1, 2) }],
+    },
+    MonsterDef {
+        key: "foe_knight", name: "Dark Knight", tier: 3, hp: 140.0, atk: 19.0, def: 10.0, spd: 2.7, rge: 1.6, aggro: 9.0,
+        xp: 55, gold: (14, 30), size: 0.9, ranged: false, special: SpecialKind::Slam, summon_key: "", boss: false, humanoid: true,
+        drops: &[Drop { key: "sword_iron", chance: 1.0, cnt: (1, 1) }, Drop { key: "mail_scale", chance: 1.0, cnt: (1, 1) }, Drop { key: "potion_hp2", chance: 0.5, cnt: (1, 1) }],
+    },
+    MonsterDef {
+        key: "foe_reaper", name: "Reaper", tier: 4, hp: 200.0, atk: 25.0, def: 13.0, spd: 3.0, rge: 1.7, aggro: 10.0,
+        xp: 90, gold: (20, 45), size: 0.95, ranged: false, special: SpecialKind::Charge, summon_key: "", boss: false, humanoid: true,
+        drops: &[Drop { key: "dagger_steel", chance: 1.0, cnt: (1, 1) }, Drop { key: "mail_scale", chance: 1.0, cnt: (1, 1) }, Drop { key: "elixir", chance: 0.4, cnt: (1, 1) }],
     },
     // ---------------- BOSSES (way harder, rarer loot)
     MonsterDef {
         key: "boss_gromlok", name: "Gromlok the Thornfather", tier: 6, hp: 950.0, atk: 30.0, def: 14.0, spd: 2.6, rge: 2.2, aggro: 11.0,
-        xp: 400, gold: (120, 260), size: 1.7, ranged: false, special: SpecialKind::Charge, summon_key: "goblin", boss: true,
+        xp: 400, gold: (120, 260), size: 1.7, ranged: false, special: SpecialKind::Charge, summon_key: "goblin", boss: true, humanoid: false,
         drops: &[
             Drop { key: "sword_runed", chance: 0.5, cnt: (1, 1) },
             Drop { key: "enchant_crystal", chance: 1.0, cnt: (2, 4) },
@@ -200,7 +228,7 @@ pub const MONSTERS: &[MonsterDef] = &[
     },
     MonsterDef {
         key: "boss_pharaoh", name: "The Bone Pharaoh", tier: 6, hp: 1150.0, atk: 34.0, def: 16.0, spd: 2.4, rge: 9.0, aggro: 12.0,
-        xp: 500, gold: (150, 320), size: 1.35, ranged: true, special: SpecialKind::Summon, summon_key: "skeleton", boss: true,
+        xp: 500, gold: (150, 320), size: 1.35, ranged: true, special: SpecialKind::Summon, summon_key: "skeleton", boss: true, humanoid: false,
         drops: &[
             Drop { key: "sword_dragon", chance: 0.5, cnt: (1, 1) },
             Drop { key: "enchant_crystal", chance: 1.0, cnt: (2, 4) },
@@ -211,7 +239,7 @@ pub const MONSTERS: &[MonsterDef] = &[
     },
     MonsterDef {
         key: "boss_varkas", name: "Varkas the Frost Tyrant", tier: 6, hp: 1400.0, atk: 38.0, def: 18.0, spd: 2.8, rge: 9.0, aggro: 12.0,
-        xp: 650, gold: (180, 400), size: 1.5, ranged: true, special: SpecialKind::EnrageSummon, summon_key: "wisp", boss: true,
+        xp: 650, gold: (180, 400), size: 1.5, ranged: true, special: SpecialKind::EnrageSummon, summon_key: "wisp", boss: true, humanoid: false,
         drops: &[
             Drop { key: "staff_ember", chance: 0.5, cnt: (1, 1) },
             Drop { key: "enchant_crystal", chance: 1.0, cnt: (3, 5) },
@@ -222,7 +250,7 @@ pub const MONSTERS: &[MonsterDef] = &[
     },
     MonsterDef {
         key: "boss_zarthul", name: "ZARTHUL THE UNDYING", tier: 8, hp: 4200.0, atk: 46.0, def: 22.0, spd: 3.2, rge: 10.0, aggro: 14.0,
-        xp: 2500, gold: (600, 1200), size: 2.2, ranged: true, special: SpecialKind::EnrageSummon, summon_key: "wraith", boss: true,
+        xp: 2500, gold: (600, 1200), size: 2.2, ranged: true, special: SpecialKind::EnrageSummon, summon_key: "wraith", boss: true, humanoid: false,
         drops: &[
             Drop { key: "sword_undying", chance: 0.5, cnt: (1, 1) },
             Drop { key: "armor_undying", chance: 0.5, cnt: (1, 1) },
@@ -243,21 +271,21 @@ pub const WORLD_BOSS_ANNOUNCE: f32 = 45.0; // announce N seconds before spawn
 /// monster population per zone type: (key, min, max)
 pub fn spawn_table(zone: u32) -> &'static [(&'static str, u32, u32)] {
     static OVER: [(&str, u32, u32); 9] = [
-        ("slime", 6, 10),
-        ("goblin", 6, 10),
-        ("wolf", 5, 8),
-        ("scorpion", 4, 7),
-        ("bandit", 3, 6),
-        ("wisp", 3, 5),
-        ("wraith", 2, 4),
-        ("ogre", 1, 2),
-        ("drake", 1, 2),
+        ("slime", 8, 12),
+        ("goblin", 8, 12),
+        ("wolf", 6, 9),
+        ("scorpion", 5, 8),
+        ("bandit", 4, 7),
+        ("wisp", 4, 6),
+        ("wraith", 3, 5),
+        ("ogre", 2, 3),
+        ("drake", 2, 3),
     ];
     static DG: [(&str, u32, u32); 4] = [
-        ("skeleton", 4, 6),
-        ("wisp", 3, 5),
-        ("orc", 2, 4),
-        ("golem", 1, 2),
+        ("skeleton", 5, 8),
+        ("wisp", 4, 6),
+        ("orc", 3, 5),
+        ("golem", 2, 3),
     ];
     if zone == 0 { &OVER } else { &DG }
 }

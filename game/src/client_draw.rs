@@ -601,6 +601,9 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
                 c.ground.iter().any(|g| {
                     g.zone == c.zone
                         && ((g.x - mp.x) * (g.x - mp.x) + (g.y - mp.y) * (g.y - mp.y)) <= 6.25
+                }) || c.bags.iter().any(|b| {
+                    b.zone == c.zone
+                        && ((b.x - mp.x) * (b.x - mp.x) + (b.y - mp.y) * (b.y - mp.y)) <= 6.25
                 })
             })
             .unwrap_or(false);
@@ -1341,6 +1344,34 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         d.circle(sx, sy - 1, 1.0, mix(rc, rgba(255, 255, 255, 255), 0.5));
     }
 
+    // loot bags (kill piles + chests)
+    for b in &c.bags {
+        if b.zone != c.zone {
+            continue;
+        }
+        let sx = px(b.x);
+        let sy = py(b.y);
+        match b.kind {
+            0 => {
+                // kill pile: a glowing heap of the dropped items
+                d.glow(sx, sy, 11.0, rgba(255, 215, 90, 255), 0.28);
+                d.circle(sx, sy, 4.0, rgba(200, 170, 80, 255));
+                d.circle(sx - 3, sy - 2, 2.0, rgba(235, 205, 110, 255));
+                d.circle(sx + 3, sy - 2, 2.0, rgba(235, 205, 110, 255));
+                d.circle(sx, sy + 3, 2.0, rgba(235, 205, 110, 255));
+            }
+            1 => {
+                // chest: brown box with gold trim + lock
+                let pulse = 0.18 + 0.08 * c.t.sin();
+                d.glow(sx, sy, 14.0, rgba(255, 210, 110, 255), pulse);
+                d.rect(sx - 7, sy - 5, 14, 10, rgba(140, 100, 55, 255));
+                d.recto(sx - 7, sy - 5, 14, 10, 1, rgba(210, 170, 90, 255));
+                d.rect(sx - 2, sy - 1, 4, 3, rgba(230, 190, 80, 255));
+            }
+            _ => {}
+        }
+    }
+
     // monsters
     for m in &c.monsters {
         if m.zone != c.zone {
@@ -1358,20 +1389,29 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         if m.enraged {
             d.ring(sx, sy, r + 1.5, 1, rgba(255, 160, 60, 255));
         }
-        d.circle(sx, sy, r, base);
-        d.circle(sx, (sy as f32 - r * 0.25) as i32, r * 0.55, mix(base, rgba(255, 255, 255, 255), 0.25));
-        // eyes
-        d.circle(sx - 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
-        d.circle(sx + 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
-        // hp bar
+        if m.humanoid {
+            // enemy NPC: humanoid body + head instead of the blob
+            d.rect(sx - 4, sy - 7, 8, 12, if m.boss { rgba(160, 40, 50, 255) } else { rgba(150, 62, 52, 255) });
+            d.circle(sx, sy - 10, 3.5, rgba(235, 212, 188, 255));
+        } else {
+            d.circle(sx, sy, r, base);
+            d.circle(sx, (sy as f32 - r * 0.25) as i32, r * 0.55, mix(base, rgba(255, 255, 255, 255), 0.25));
+            // eyes
+            d.circle(sx - 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
+            d.circle(sx + 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
+        }
+        // hp bar — red for every hostile (monsters and enemy NPCs alike)
         let frac = (m.hp / m.maxhp).clamp(0.0, 1.0);
-        d.rect(sx - 8, sy - r as i32 - 8, 16, 3, rgba(30, 10, 10, 255));
-        d.rect(sx - 8, sy - r as i32 - 8, (16.0 * frac) as i32, 3, rgba(210, 50, 50, 255));
-        let name = m.boss
+        let bar_y = if m.humanoid { sy - 17 } else { sy - r as i32 - 8 };
+        d.rect(sx - 8, bar_y, 16, 3, rgba(30, 10, 10, 255));
+        d.rect(sx - 8, bar_y, (16.0 * frac) as i32, 3, rgba(210, 50, 50, 255));
+        // name: bosses and enemy NPCs carry theirs
+        let name = (m.boss || m.humanoid)
             .then(|| monster(&m.key).map(|md| md.name.to_string()).unwrap_or(m.key.clone()))
             .unwrap_or_default();
-        if m.boss && !name.is_empty() {
-            d.textc(sx, sy + r as i32 + 6, &name, 1, rgba(255, 120, 100, 255));
+        if !name.is_empty() {
+            let ny = if m.humanoid { sy - 24 } else { sy + r as i32 + 6 };
+            d.textc(sx, ny, &name, 1, rgba(255, 120, 100, 255));
         }
     }
 
@@ -1452,7 +1492,9 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         d.textc(sx, sy - 22, &nm, 1, nc);
         let frac = (p.hp / p.maxhp).clamp(0.0, 1.0);
         d.rect(sx - 9, sy - 16, 18, 3, rgba(20, 20, 26, 255));
-        d.rect(sx - 9, sy - 16, (18.0 * frac) as i32, 3, rgba(90, 200, 90, 255));
+        // AI NPCs (bots) carry a blue bar; real players stay green
+        d.rect(sx - 9, sy - 16, (18.0 * frac) as i32, 3,
+            if p.bot { rgba(70, 140, 230, 255) } else { rgba(90, 200, 90, 255) });
         if p.dead {
             d.textc(sx, sy, "x_x", 1, rgba(255, 255, 255, 200));
         }
@@ -1733,6 +1775,7 @@ fn panel(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         7 => panel_ah(c, inp, vw, vh, d),
         8 => panel_editor(c, inp, vw, vh, d),
         9 => panel_build(c, inp, vw, vh, d),
+        10 => panel_loot(c, inp, vw, vh, d),
         4 => panel_chat(c, inp, vw, vh, d),
         _ => {}
     }
@@ -1842,6 +1885,52 @@ fn panel_inv(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         if btn(c, inp, x + 180, ay, 76, 24, "SELL", d) {
             c.send_shop_sell(c.sel as u8);
         }
+    }
+}
+
+// ---- loot (panel 10) ---------------------------------------------------------
+fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 340;
+    let h = 300;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("loot   [{}]g   (ESC closes)", c.gold));
+
+    // rows: every bag within the sim's sweep radius (2.5 tiles), nearest first
+    let mut rows: Vec<(f32, u32, u8, Vec<CItem>)> = Vec::new();
+    if let Some(mp) = c.my() {
+        for b in &c.bags {
+            if b.zone != c.zone {
+                continue;
+            }
+            let dd = (b.x - mp.x) * (b.x - mp.x) + (b.y - mp.y) * (b.y - mp.y);
+            if dd <= 6.25 {
+                rows.push((dd, b.id, b.kind, b.items.clone()));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    if rows.is_empty() {
+        d.text(x + 12, y + 34, "no treasure within reach —", 1, rgba(170, 175, 200, 255));
+        d.text(x + 12, y + 46, "kill monsters or find a chest", 1, rgba(170, 175, 200, 255));
+        return;
+    }
+    let mut yy = y + 32;
+    for (_, id, kind, items) in rows {
+        let label = if kind == 1 { "chest" } else { "pile" };
+        d.text(x + 12, yy, &format!("{label} · {} items", items.len()), 1, rgba(225, 230, 255, 255));
+        if btn(c, inp, x + w - 60, yy - 4, 48, 18, "TAKE", d) {
+            c.send_loot_bag(id);
+        }
+        // item chips (rarity-colored), up to 6
+        let mut ix = x + 12;
+        for it in items.iter().take(6) {
+            let nm: String = it.name.chars().take(7).collect();
+            d.textc(ix + 22, yy + 24, &nm, 1, *rarity_color(&it.rarity));
+            ix += 44;
+        }
+        yy += 44;
     }
 }
 

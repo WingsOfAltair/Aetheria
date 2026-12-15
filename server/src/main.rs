@@ -22,7 +22,7 @@ use lf_net::{
     M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
     M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
     M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT,
-    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_LOOT, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
+    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_LOOT, M_LOOT_BAG, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
     M_SHOP_BUY, M_SHOP_SELL,
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
@@ -64,6 +64,9 @@ struct World {
     /// account bound to each socket (set on M_LOGIN/M_REGISTER, cleared on
     /// M_LOGOUT / disconnect) — drives the per-account character list.
     slot_account: HashMap<u32, String>,
+    /// last-encoded loot-bag fingerprint (id, item count) per bag — the ENT_UPD
+    /// bag section rides a dirty flag so an unchanged bag set costs one byte
+    bag_fp: Vec<(u32, u16)>,
     tick_n: u64,
 }
 
@@ -597,6 +600,7 @@ impl World {
             M_MOUNT => Action::SetMount(r.u8()),
             M_RUN => Action::SetRun(r.u8()),
             M_LOOT => Action::Loot,
+            M_LOOT_BAG => Action::LootBag(r.u32()),
             _ => return,
         };
         // level-editor actions mutate the map -> re-sync that zone to everyone
@@ -683,6 +687,21 @@ impl World {
             w.f32(n.x);
             w.f32(n.y);
         }
+        // loot bags — the zone bundle is the join/zone-change snapshot: a
+        // client that joins or changes zone sees every chest / kill pile
+        let bags: Vec<_> = self.sim.bags.iter().filter(|b| b.zone == zone).collect();
+        w.u32(bags.len() as u32);
+        for b in bags {
+            w.u32(b.id);
+            w.u32(b.zone);
+            w.f32(b.x);
+            w.f32(b.y);
+            w.u8(b.kind);
+            w.u16(b.items.len() as u16);
+            for it in &b.items {
+                encode_item(it, &mut w);
+            }
+        }
         frame(&mut out, M_FULL, w);
         out
     }
@@ -740,7 +759,7 @@ impl World {
     }
 
     // ----- per-tick entity update --------------------------------------------
-    fn encode_ent_upd(&self) -> Vec<u8> {
+    fn encode_ent_upd(&mut self) -> Vec<u8> {
         let mut w = W::new();
         w.u32(self.sim.players.len() as u32);
         for p in &self.sim.players {
@@ -788,6 +807,7 @@ impl World {
             if m.boss { flags |= 1; }
             if m.enraged { flags |= 2; }
             if m.ranged { flags |= 4; }
+            if m.humanoid { flags |= 8; }
             w.u8(flags);
             w.u32(m.target);
         }
@@ -812,6 +832,26 @@ impl World {
             w.u8(b.kind as u8);
             w.u32(b.owner);
             w.u16(b.hp.min(65535.0) as u16);
+        }
+        // loot bags — dirty-flagged: the bag set is re-sent (full list) only
+        // when it changed since the last encode; unchanged ticks cost one byte
+        let fp: Vec<(u32, u16)> = self.sim.bags.iter().map(|b| (b.id, b.items.len() as u16)).collect();
+        let dirty = fp != self.bag_fp;
+        w.u8(dirty as u8);
+        if dirty {
+            w.u32(fp.len() as u32);
+            for b in &self.sim.bags {
+                w.u32(b.id);
+                w.u32(b.zone);
+                w.f32(b.x);
+                w.f32(b.y);
+                w.u8(b.kind);
+                w.u16(b.items.len() as u16);
+                for it in &b.items {
+                    encode_item(it, &mut w);
+                }
+            }
+            self.bag_fp = fp;
         }
         frame_vec(M_ENT_UPD, w)
     }
@@ -1124,6 +1164,7 @@ fn main() {
         clients: HashMap::new(),
         slot_zone: HashMap::new(),
         slot_account: HashMap::new(),
+        bag_fp: Vec::new(),
         tick_n: 0,
     }));
     let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap_or_else(|e| {
@@ -1188,6 +1229,7 @@ mod tests {
                 clients: HashMap::new(),
                 slot_zone: HashMap::new(),
                 slot_account: HashMap::new(),
+                bag_fp: Vec::new(),
                 tick_n: 0,
             };
             for slot in [1u32, 2, 3, 4, 5, 6] {
@@ -1450,5 +1492,119 @@ mod tests {
             frames.iter().any(|(id, _)| *id == M_KICK),
             "the resumed slot must kick the newer slot"
         );
+    }
+
+    /// The whole kill-pile pipeline end to end: a GM-spawned bot dies → its
+    /// gear piles into a LootBag at its feet → the next ENT_UPD carries the
+    /// bag section (dirty flag) → the client's copy gains it → right-clicking
+    /// the corpse opens the loot panel. Without that ride a corpse loots
+    /// nothing — the panel never pops.
+    #[test]
+    fn kill_pile_rides_the_ent_upd_and_opens_on_rmb() {
+        use lf_game::client::{Client, Scene};
+
+        let mut h = Harness::new("killpile");
+        // slot 1 joins a GM character (the killer)
+        h.send(1, M_CREA_REQ, crea_payload_gm("hero"));
+        h.drain();
+        // GM-spawn a bot (default persona): it lands at the save point with
+        // a weapon, armor and three potions
+        let mut w = W::new();
+        w.u8(0); // mode: default persona
+        w.strf("", 20); // name: random
+        w.u8(255); // cls: random
+        w.u8(255); // style: random
+        w.u16(0); // level: random
+        h.send(1, M_GM_SPAWN_BOT, w.into_vec());
+        h.drain();
+        // tick #1: the queued spawn action lands
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        h.drain();
+        // find the bot + the hero and kill the bot (killer = the hero)
+        let (bot_id, hero_id) = {
+            let mut bot_id = 0;
+            let mut hero_id = 0;
+            for p in &h.world.sim.players {
+                if p.bot.is_some() {
+                    bot_id = p.id;
+                }
+                if p.net_slot == 1 {
+                    hero_id = p.id;
+                }
+            }
+            (bot_id, hero_id)
+        };
+        assert!(bot_id != 0 && hero_id != 0, "hero + bot must be in the world");
+        let nb0 = h.world.sim.bags.len(); // the per-zone treasure chests
+        h.world.sim.kill_player(bot_id, hero_id);
+        assert_eq!(h.world.sim.bags.len(), nb0 + 1, "the kill must pile into one LootBag");
+        let (pile_x, pile_y, pile_items) = {
+            let pile = h.world.sim.bags.last().unwrap();
+            (pile.x, pile.y, pile.items.len())
+        };
+        assert_eq!(pile_items, 5, "weapon + armor + three potions");
+        // tick #2: the entity update must carry the fresh kill pile
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        let ent = h
+            .drain()
+            .into_iter()
+            .find(|(id, _)| *id == M_ENT_UPD)
+            .expect("an ENT_UPD frame must ride the tick");
+        // walk the ENT_UPD payload to the bag section: players, monsters,
+        // projectiles, ground items, buildings, then the dirty flag + list
+        let mut r = R::new(&ent.1);
+        for _ in 0..r.u32() {
+            // player record
+            r.u32(); r.strf(32); r.u8(); r.u32(); r.u8(); r.f32(); r.f32();
+            r.u16(); r.u16(); r.u16(); r.u16(); r.u32(); r.u32(); r.f32(); r.u8(); r.u32(); r.u8(); r.u8(); r.u8(); r.u8();
+        }
+        for _ in 0..r.u32() {
+            // monster record
+            r.u32(); r.strf(24); r.u32(); r.f32(); r.f32(); r.u16(); r.u16(); r.u8(); r.u8(); r.u8(); r.u32();
+        }
+        for _ in 0..r.u32() {
+            r.f32(); r.f32(); r.u8(); // projectiles
+        }
+        for _ in 0..r.u32() {
+            r.u32(); r.f32(); r.f32(); // ground items
+            lf_net::decode_item(&mut r);
+        }
+        for _ in 0..r.u32() {
+            r.u32(); r.i32(); r.i32(); r.u8(); r.u32(); r.u16(); // buildings
+        }
+        let bags_dirty = r.u8() != 0;
+        let nb = r.u32();
+        assert!(bags_dirty, "the fresh kill pile must ride the dirty flag");
+        assert_eq!(nb as usize, h.world.sim.bags.len(), "the full bag list rides the update");
+        // the client's copy: the ENT_UPD frame repopulates the bags, and RMB
+        // next to the corpse (the pile sits at the bot's feet) opens the panel
+        let mut c = Client::default();
+        c.me = hero_id;
+        c.scene = Scene::World;
+        c.apply(M_ENT_UPD, &ent.1);
+        assert_eq!(c.bags.len(), h.world.sim.bags.len(), "the client must see every bag");
+        // stand on the corpse
+        let i = c.players.iter().position(|p| p.id == hero_id).unwrap();
+        c.players[i].x = pile_x;
+        c.players[i].y = pile_y;
+        c.rmb_edge = true;
+        c.update(1.0 / 60.0);
+        assert_eq!(c.panel, 10, "RMB on the corpse must open the loot panel");
+    }
+
+    fn crea_payload_gm(name: &str) -> Vec<u8> {
+        let mut w = W::new();
+        w.u8(0);
+        w.strf(name, 32);
+        w.u8(0); // class
+        w.u8(0); // race
+        w.u16(1); // level
+        w.u8(1); // gm
+        for _ in 0..9 {
+            w.u16(50); // creation stats — derived server-side
+        }
+        w.into_vec()
     }
 }
