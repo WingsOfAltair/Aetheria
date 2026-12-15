@@ -370,7 +370,9 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         // Shift: run toggle (the touch RUN button mirrors this)
         c.toggle_run();
     } else if inp.edge(108) {
-        // L: loot the ground drops around the player (the LOOT button mirrors this)
+        // L: sweep the ground drops + treasure bags around the player (the
+        // touch LOOT button opens the loot LIST instead; this stays the direct
+        // sweep for keyboard players)
         c.send_loot();
     }
 }
@@ -622,7 +624,9 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
         d.circle(BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2 as f32, rgba(20, 22, 36, if loot_hot { 235 } else { 200 }));
         d.ring(
             BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2 as f32, 2,
-            if loot_ready { rgba(230, 190, 80, 255) } else if loot_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+            // gold while a drop sits in the sweep radius OR the list is open
+            // (the button is the list's toggle now)
+            if loot_ready || c.panel == 10 { rgba(230, 190, 80, 255) } else if loot_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
         );
         d.textc(BTN_LOOT.0, BTN_LOOT.1 - 4, "LOOT", 1, rgba(230, 232, 250, 255));
     }
@@ -656,7 +660,11 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
         c.toggle_run();
     }
     if c.scene == Scene::World && tap_hit_c(inp, BTN_LOOT.0, BTN_LOOT.1, BTN_LOOT.2) {
-        c.send_loot();
+        // The touch LOOT button opens the loot LIST (panel 10) instead of
+        // sweeping everything with the old direct send_loot: tap a row's TAKE
+        // to loot that pile, TAKE ALL for the sweep, tap LOOT again to close.
+        // The L hotkey keeps the direct sweep for keyboard players.
+        c.panel = if c.panel == 10 { 0 } else { 10 };
     }
 
     // ---- virtual keyboard (name / chat entry) ----
@@ -1781,7 +1789,8 @@ fn panel(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     }
 }
 
-/// button helper: returns true when clicked this frame (lmb edge inside rect)
+/// button helper: returns true when clicked this frame — the mouse click edge
+/// over the rect, or a finger contact that just landed on it (tap_hit)
 fn btn(c: &mut Client, inp: &Inp, x: i32, y: i32, w: i32, h: i32, label: &str, d: &mut DrawList) -> bool {
     let hot = inp.mouse_x >= x && inp.mouse_x < x + w && inp.mouse_y >= y && inp.mouse_y < y + h;
     let col = if hot { rgba(64, 68, 110, 255) } else { rgba(30, 32, 52, 255) };
@@ -1789,7 +1798,11 @@ fn btn(c: &mut Client, inp: &Inp, x: i32, y: i32, w: i32, h: i32, label: &str, d
     d.recto(x, y, w, h, 1, if hot { rgba(160, 170, 255, 255) } else { rgba(95, 100, 145, 255) });
     d.textc(x + w / 2, y + h / 2 - 3, label, 1, rgba(230, 232, 250, 255));
     let _ = c;
-    hot && inp.lmb_edge
+    // The contact path is what lets panel buttons fire while a stick finger
+    // holds lmb — web latches lmb_edge only while !lmb, so a second finger's
+    // tap never raises the mouse edge; tap_hit covers both paths (its mouse
+    // clause is exactly `hot && lmb_edge`).
+    tap_hit(inp, x, y, w, h)
 }
 
 fn panel_bg(d: &mut DrawList, x: i32, y: i32, w: i32, h: i32, title: &str) {
@@ -1894,9 +1907,19 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     let h = 300;
     let x = vw / 2 - w / 2;
     let y = vh / 2 - h / 2;
-    panel_bg(d, x, y, w, h, &format!("loot   [{}]g   (ESC closes)", c.gold));
+    let closer = if c.touch_on { "LOOT" } else { "ESC" };
+    panel_bg(d, x, y, w, h, &format!("loot   [{}]g   ({} closes)", c.gold, closer));
 
-    // rows: every bag within the sim's sweep radius (2.5 tiles), nearest first
+    // TAKE ALL (header, right): the direct sweep — ground drops + every nearby
+    // bag in one shot, what the L hotkey does on its own
+    if btn(c, inp, x + w - 96, y + 6, 88, 20, "TAKE ALL", d) {
+        c.send_loot();
+    }
+
+    // rows: every bag within the sim's sweep radius (2.5 tiles), nearest first;
+    // kind 0 pile / 1 chest rows take their bag id. One aggregated "ground" row
+    // (kind 2) carries the loose drops — ground items have no per-item wire
+    // message, so that row's TAKE is the sweep like TAKE ALL.
     let mut rows: Vec<(f32, u32, u8, Vec<CItem>)> = Vec::new();
     if let Some(mp) = c.my() {
         for b in &c.bags {
@@ -1908,6 +1931,21 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
                 rows.push((dd, b.id, b.kind, b.items.clone()));
             }
         }
+        let mut gitems: Vec<CItem> = Vec::new();
+        let mut gd = f32::MAX;
+        for g in &c.ground {
+            if g.zone != c.zone {
+                continue;
+            }
+            let dd = (g.x - mp.x) * (g.x - mp.x) + (g.y - mp.y) * (g.y - mp.y);
+            if dd <= 6.25 {
+                gd = gd.min(dd);
+                gitems.push(g.item.clone());
+            }
+        }
+        if !gitems.is_empty() {
+            rows.push((gd, 0, 2, gitems));
+        }
     }
     rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -1917,11 +1955,22 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         return;
     }
     let mut yy = y + 32;
-    for (_, id, kind, items) in rows {
-        let label = if kind == 1 { "chest" } else { "pile" };
+    // six rows fit the 300 px panel (32 + 6 * 44); anything past that stays
+    // reachable through TAKE ALL
+    for (_, id, kind, items) in rows.into_iter().take(6) {
+        let label = match kind {
+            1 => "chest",
+            2 => "ground",
+            _ => "pile",
+        };
         d.text(x + 12, yy, &format!("{label} · {} items", items.len()), 1, rgba(225, 230, 255, 255));
         if btn(c, inp, x + w - 60, yy - 4, 48, 18, "TAKE", d) {
-            c.send_loot_bag(id);
+            if kind == 2 {
+                // loose drops: the sweep is the only take there is
+                c.send_loot();
+            } else {
+                c.send_loot_bag(id);
+            }
         }
         // item chips (rarity-colored), up to 6
         let mut ix = x + 12;
@@ -2482,7 +2531,8 @@ mod kb_tests {
 mod multitouch_tests {
     use super::*;
     use crate::client::Client;
-    use lf_net::{M_ATTACK, M_MOUNT, M_LOOT, M_RUN};
+    use crate::client::CBag;
+    use lf_net::{M_ATTACK, M_MOUNT, M_LOOT, M_LOOT_BAG, M_RUN};
 
     /// One frame with the given contacts. lmb stays true and the mouse edge
     /// is off — that is the stick-held state on both targets (the web latches
@@ -2616,9 +2666,10 @@ mod multitouch_tests {
     }
 
     /// A second finger taps LOOT while the stick finger holds: the contact tap
-    /// sends the loot sweep (empty payload).
+    /// opens the loot LIST (panel 10) instead of sweeping everything with a
+    /// direct M_LOOT.
     #[test]
-    fn loot_button_contact_taps_loot() {
+    fn loot_button_tap_opens_the_loot_list() {
         let mut c = Client::default();
         c.scene = Scene::World;
         rider(&mut c);
@@ -2627,6 +2678,97 @@ mod multitouch_tests {
             vec![
                 Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
                 Touch { id: 2, x: BTN_LOOT.0, y: BTN_LOOT.1, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        assert_eq!(c.panel, 10, "the LOOT tap must open the loot list");
+        let f = sent(&c);
+        assert!(!f.iter().any(|(id, _)| *id == M_LOOT), "no direct sweep: {f:?}");
+    }
+
+    /// Tapping LOOT again while the list is open closes it (the button toggles
+    /// the list) — and still sends no sweep.
+    #[test]
+    fn loot_button_tap_again_closes_the_list() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        c.panel = 10;
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: BTN_LOOT.0, y: BTN_LOOT.1, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        assert_eq!(c.panel, 0, "the second LOOT tap must close the list");
+        let f = sent(&c);
+        assert!(!f.iter().any(|(id, _)| *id == M_LOOT), "{f:?}");
+    }
+
+    /// The loot list's TAKE fires on a contact tap while the stick finger holds
+    /// lmb (the btn() contact path): M_LOOT_BAG carries the bag id. Geometry:
+    /// panel 340x300 centered -> (310, 150); first row TAKE = (590, 178, 48, 18).
+    #[test]
+    fn loot_take_fires_on_a_contact_tap() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        c.panel = 10;
+        c.bags.push(CBag {
+            id: 910,
+            zone: 0,
+            x: 1.0,
+            y: 0.0,
+            kind: 0,
+            items: vec![CItem {
+                key: "sword_wood".into(),
+                name: "Wooden Sword".into(),
+                kind: 0,
+                slot: 0,
+                rarity: 0,
+                count: 1,
+                atk: 3.0,
+                def: 0.0,
+                hp: 0.0,
+                mp: 0.0,
+                enchant: 0,
+                val: 10,
+            }],
+        });
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: 600, y: 185, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let want: Vec<u8> = 910u32.to_le_bytes().to_vec();
+        let f = sent(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_LOOT_BAG && *p == want),
+            "TAKE must send M_LOOT_BAG(910), got {f:?}"
+        );
+    }
+
+    /// TAKE ALL in the panel header (554, 156, 88, 20) runs the direct sweep —
+    /// the old LOOT-button behavior, kept as an explicit choice inside the list.
+    #[test]
+    fn loot_take_all_sweeps() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        c.panel = 10;
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x: 590, y: 165, down: true },
             ],
             false,
             (STICK_CX, STICK_CY),
