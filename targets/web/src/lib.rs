@@ -357,6 +357,14 @@ pub extern "C" fn a_kicked() -> u32 {
     unsafe { !app().client.kicked.is_empty() as u32 }
 }
 
+/// 1 once the options menu's EXIT GAME was pressed. The JS glue closes the
+/// socket + window; if window.close() is blocked (a tab the script didn't
+/// open) the in-canvas exit screen stays up until the tab is closed by hand.
+#[no_mangle]
+pub extern "C" fn a_quit() -> u32 {
+    unsafe { app().client.quit as u32 }
+}
+
 /// UTF-8 kick/status string (read a_status_len() bytes).
 #[no_mangle]
 pub extern "C" fn a_status_ptr() -> u32 {

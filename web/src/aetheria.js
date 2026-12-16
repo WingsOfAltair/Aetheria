@@ -136,9 +136,11 @@ let ws = null;
 let wsOpen = false;
 let reconnectT = 0;
 let wsBorn = 0; // when the current socket was created (stuck-CONNECTING guard)
+let quitDone = false; // EXIT GAME fired: socket closed + window close attempted
 function scheduleReconnect() {
   if (reconnectT) return;
-  if (E && E.a_kicked()) return; // kicked: wait for the user to dismiss it
+  // kicked / exited: wait for the user to dismiss it (or the tab to close)
+  if (E && (E.a_kicked() || E.a_quit())) return;
   reconnectT = setTimeout(() => {
     reconnectT = 0;
     connect();
@@ -213,9 +215,9 @@ function loop(ts) {
   // to strand the client on a dead socket. CLOSED retries right away; a socket
   // wedged in CONNECTING/CLOSING (handshake never completed, close never
   // arrived) is torn down and retried after 5 s. Never while the client was
-  // kicked (see policy above); once the user dismisses the kick, retries
-  // resume here.
-  if (!wsOpen && (!E || !E.a_kicked()) && !reconnectT) {
+  // kicked (see policy above) or the game was exited (EXIT GAME closed the
+  // socket on purpose); once the user dismisses the kick, retries resume here.
+  if (!wsOpen && (!E || (!E.a_kicked() && !E.a_quit())) && !reconnectT) {
     if (!ws || ws.readyState === WebSocket.CLOSED) {
       scheduleReconnect();
     } else if (ws.readyState !== WebSocket.OPEN && Date.now() - wsBorn > 5000) {
@@ -233,6 +235,15 @@ function loop(ts) {
     if (ln > 0 && wsOpen && ws && ws.readyState === WebSocket.OPEN) {
       const op = E.a_net_out_ptr();
       ws.send(new Uint8Array(mem.buffer, op, ln));
+    }
+
+    // EXIT GAME (options menu): close the socket + the window. window.close()
+    // is blocked for tabs the script didn't open — then the loop keeps running
+    // so the in-canvas exit screen stays up until the tab is closed by hand.
+    if (E.a_quit() && !quitDone) {
+      quitDone = true;
+      try { if (ws) ws.close(); } catch (_) {}
+      try { window.close(); } catch (_) {}
     }
   } catch (err) {
     // Keep the loop alive: a one-off throw must not kill the socket retries
@@ -255,8 +266,8 @@ function loop(ts) {
     connect();
     const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
     setStatus(coarse
-      ? "ready — touch: stick moves · ATK attacks · ABC keyboard · MENU panels"
-      : "ready — WASD/arrows move · LMB attack · F9 menu");
+      ? "ready — touch: stick moves · ATK attacks · ABC keyboard · MENU panels · OPT options"
+      : "ready — WASD/arrows move · LMB attack · F9 menu · ESC options");
     requestAnimationFrame(loop);
   } catch (err) {
     setStatus("failed to start: " + err.message);

@@ -322,6 +322,12 @@ pub struct Client {
     // UI state
     pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor 9 build 10 loot
     pub sel: i32,
+    /// in-world options menu (Escape): modal overlay with LOG OUT / EXIT GAME
+    pub options_menu: bool,
+    /// exit-game request set by the options menu's EXIT GAME button — the
+    /// targets check it after draw_frame: desktop leaves the message loop,
+    /// the web glue closes the socket + window
+    pub quit: bool,
     pub chat_lines: Vec<(u32, String)>, // color, text
     pub chat_buf: String,
     pub fx: Fx,
@@ -397,6 +403,8 @@ impl Default for Client {
             stick_knob: (0.0, 0.0),
             panel: 0,
             sel: -1,
+            options_menu: false,
+            quit: false,
             chat_lines: Vec::new(),
             chat_buf: String::new(),
             fx: Fx { parts: Vec::new(), texts: Vec::new(), shake: 0.0, flash: 0.0, flash_c: 0 },
@@ -493,6 +501,8 @@ impl Client {
             stick_knob: (0.0, 0.0),
             panel: 0,
             sel: -1,
+            options_menu: false,
+            quit: false,
             chat_lines: Vec::new(),
             chat_buf: String::new(),
             fx: Fx { parts: Vec::new(), texts: Vec::new(), shake: 0.0, flash: 0.0, flash_c: 0 },
@@ -697,6 +707,17 @@ impl Client {
         self.session_user.clear();
         self.session_pass.clear();
         self.go_to_login();
+    }
+
+    /// LOG OUT in the world (options menu): leave the world back to the
+    /// character selection screen. M_LOGOUT sub 1 tells the server to save +
+    /// drop this character's entity while KEEPING the account binding (the
+    /// selection screen's account log-out sends the empty payload instead);
+    /// the server replies the refreshed M_CREA_LIST, which flips the scene.
+    pub fn logout_to_selection(&mut self) {
+        self.options_menu = false;
+        self.send_raw(M_LOGOUT, &[1]);
+        self.go_to_selection();
     }
 
     /// Send the sign-in request (M_LOGIN).
@@ -1128,6 +1149,9 @@ impl Client {
                 let mut r = R::new(p);
                 self.kicked = r.strf(64);
                 self.connected = false;
+                // the kick screen covers everything — clear a stale options
+                // menu so re-entering the world doesn't inherit it
+                self.options_menu = false;
                 // The kick ended the session: drop the auth state so the
                 // reconnecting client lands on the login gate (see the
                 // M_CREA_LIST scene gate). The stored session credentials

@@ -153,6 +153,16 @@ pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList)
     handle_input(c, inp, vw, vh, &ts);
     c.update(1.0 / 60.0);
 
+    // EXIT GAME (options menu): the targets stop the app — desktop leaves the
+    // message loop, the web glue closes the socket + window. The in-canvas
+    // exit screen keeps the frame alive until the tab/window actually closes.
+    if c.quit {
+        d.rect(0, 0, vw, vh, rgba(10, 12, 22, 255));
+        d.textc(vw / 2, vh / 2 - 24, "GAME EXITED", 2, rgba(230, 232, 250, 255));
+        d.textc(vw / 2, vh / 2 + 6, "the game has been closed", 1, rgba(150, 155, 185, 255));
+        d.textc(vw / 2, vh / 2 + 26, "close this window (or tab) to finish", 1, rgba(120, 120, 150, 255));
+        return;
+    }
     if !c.kicked.is_empty() {
         kick_screen(c, inp, vw, vh, d);
         return;
@@ -168,6 +178,9 @@ pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList)
             world(c, inp, vw, vh, d);
             hud(c, inp, vw, vh, d);
             panel(c, inp, vw, vh, d);
+            if c.options_menu {
+                options_menu(c, inp, vw, vh, d);
+            }
         }
     }
     // touch widgets draw last, on top of every scene (stick, action buttons,
@@ -280,6 +293,15 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
             return;
         }
     }
+    // options menu open (Escape): the modal freezes movement + hotkeys —
+    // Escape closes it, the menu's buttons handle the rest
+    if c.options_menu {
+        c.move_dir = (0.0, 0.0);
+        if inp.edge(K_ESCAPE) {
+            c.options_menu = false;
+        }
+        return;
+    }
     // movement
     let mut dx = 0.0f32;
     let mut dy = 0.0f32;
@@ -356,8 +378,14 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         let slot = if inp.edge(49) { 0 } else if inp.edge(50) { 1 } else { 2 };
         c.send_ability(slot);
     } else if inp.edge(K_ESCAPE) {
-        c.panel = 0;
-        c.sel = -1;
+        // a panel open: Escape just closes it; otherwise it opens the options
+        // menu (the menu toggles closed via the early gate above)
+        if c.panel != 0 {
+            c.panel = 0;
+            c.sel = -1;
+        } else {
+            c.options_menu = true;
+        }
     } else if inp.edge(102) {
         // F: save at camp/chest
         if near_build(c, 4) || near_build(c, 0) {
@@ -423,6 +451,9 @@ const BTN_ABC: (i32, i32, i32) = (776, 506, 27);
 const BTN_RIDE: (i32, i32, i32) = (850, 372, 27);
 const BTN_RUN: (i32, i32, i32) = (776, 440, 27);
 const BTN_LOOT: (i32, i32, i32) = (776, 372, 27);
+// options-menu entry (World scene only): the touch path for Escape — phones
+// have no keyboard, so OPT opens/closes the menu (Escape is keyboard-only)
+const BTN_OPT: (i32, i32, i32) = (926, 440, 27);
 
 // virtual-keyboard letter rows, upper + lower (the CAPS key picks one)
 const KB_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
@@ -629,6 +660,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             if loot_ready || c.panel == 10 { rgba(230, 190, 80, 255) } else if loot_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
         );
         d.textc(BTN_LOOT.0, BTN_LOOT.1 - 4, "LOOT", 1, rgba(230, 232, 250, 255));
+        // OPT: the options-menu entry (the touch path for Escape)
+        let opt_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_OPT.0, BTN_OPT.1, BTN_OPT.2));
+        d.circle(BTN_OPT.0, BTN_OPT.1, BTN_OPT.2 as f32, rgba(20, 22, 36, if opt_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_OPT.0, BTN_OPT.1, BTN_OPT.2 as f32, 2,
+            // gold while the menu is open (the button is the menu's toggle)
+            if c.options_menu { rgba(230, 190, 80, 255) } else if opt_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_OPT.0, BTN_OPT.1 - 4, "OPT", 1, rgba(230, 232, 250, 255));
     }
 
     // ---- button actions ----
@@ -636,18 +676,23 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     // button (two thumbs can press two buttons in one frame), and the mouse
     // edge still fires for mouse/pen players.
     if tap_hit_c(inp, BTN_MENU.0, BTN_MENU.1, BTN_MENU.2) {
-        // cycle panels: inv -> quest -> craft -> shop -> chat -> close
-        c.panel = match c.panel {
-            0 => 1,
-            1 => 2,
-            2 => 3,
-            3 => 6,
-            6 => 4,
-            4 => 0,
-            _ => 0,
-        };
-        if c.panel == 4 {
-            c.kb_open = true;
+        if c.options_menu {
+            // the options menu covers the panel cycle: MENU closes it
+            c.options_menu = false;
+        } else {
+            // cycle panels: inv -> quest -> craft -> shop -> chat -> close
+            c.panel = match c.panel {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                3 => 6,
+                6 => 4,
+                4 => 0,
+                _ => 0,
+            };
+            if c.panel == 4 {
+                c.kb_open = true;
+            }
         }
     }
     if tap_hit_c(inp, BTN_ABC.0, BTN_ABC.1, BTN_ABC.2) {
@@ -665,6 +710,10 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
         // to loot that pile, TAKE ALL for the sweep, tap LOOT again to close.
         // The L hotkey keeps the direct sweep for keyboard players.
         c.panel = if c.panel == 10 { 0 } else { 10 };
+    }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_OPT.0, BTN_OPT.1, BTN_OPT.2) {
+        // OPT toggles the options menu — the touch path for Escape
+        c.options_menu = !c.options_menu;
     }
 
     // ---- virtual keyboard (name / chat entry) ----
@@ -1811,6 +1860,35 @@ fn panel_bg(d: &mut DrawList, x: i32, y: i32, w: i32, h: i32, title: &str) {
     d.text(x + 10, y + 8, title, 1, rgba(230, 232, 250, 255));
 }
 
+// ---- options menu (Escape in the world) -------------------------------------
+/// Modal overlay on top of the world + HUD + panels: RESUME / LOG OUT /
+/// EXIT GAME. Escape (or RESUME) closes it; LOG OUT asks the server to save +
+/// drop the character back to the selection screen; EXIT GAME asks the target
+/// to stop the app (desktop leaves the loop, web closes socket + window).
+fn options_menu(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    // dim the world behind the modal
+    d.rect(0, 0, vw, vh, rgba(6, 8, 16, 180));
+    let w = 300;
+    let h = 240;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    d.rect(x, y, w, h, rgba(14, 16, 28, 245));
+    d.recto(x, y, w, h, 1, rgba(100, 106, 155, 255));
+    d.textc(vw / 2, y + 14, "OPTIONS", 1, rgba(230, 232, 250, 255));
+    if !c.name.is_empty() {
+        d.textc(vw / 2, y + 34, &format!("{}  ·  level {}", c.name, c.level), 1, rgba(150, 155, 185, 255));
+    }
+    let bw = 200;
+    let bx = vw / 2 - bw / 2;
+    let b_resume = btn(c, inp, bx, y + 62, bw, 30, "RESUME", d);
+    let b_logout = btn(c, inp, bx, y + 102, bw, 30, "LOG OUT", d);
+    let b_exit = btn(c, inp, bx, y + 142, bw, 30, "EXIT GAME", d);
+    if b_resume { c.options_menu = false; }
+    if b_logout { c.logout_to_selection(); }
+    if b_exit { c.quit = true; }
+    d.textc(vw / 2, y + h - 26, "ESC / RESUME closes  ·  LOG OUT returns to character selection", 1, rgba(120, 120, 150, 255));
+}
+
 // ---- inventory (panel 1) ----------------------------------------------------
 fn panel_inv(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     let w = 340;
@@ -2775,5 +2853,142 @@ mod multitouch_tests {
         );
         let f = sent(&c);
         assert!(f.iter().any(|(id, _)| *id == M_LOOT), "{f:?}");
+    }
+}
+
+#[cfg(test)]
+mod options_menu_tests {
+    use super::*;
+    use crate::client::Client;
+    use lf_net::M_LOGOUT;
+
+    fn world() -> Client {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        c.name = "hero".to_string();
+        c.level = 5;
+        c
+    }
+
+    fn frame(c: &mut Client, mouse: (i32, i32), lmb_edge: bool, escape_edge: bool) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: {
+                let mut e = [false; 256];
+                if escape_edge {
+                    e[K_ESCAPE as usize] = true;
+                }
+                e
+            },
+            mouse_x: mouse.0,
+            mouse_y: mouse.1,
+            lmb: lmb_edge,
+            rmb: false,
+            lmb_edge,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: Vec::new(),
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    fn sent(c: &Client) -> Vec<(u16, Vec<u8>)> {
+        c.tx
+            .iter()
+            .map(|f| (u16::from_le_bytes([f[0], f[1]]), f[4..].to_vec()))
+            .collect()
+    }
+
+    /// Escape in the world opens the options menu; Escape again closes it.
+    #[test]
+    fn escape_toggles_the_options_menu() {
+        let mut c = world();
+        frame(&mut c, (480, 300), false, true);
+        assert!(c.options_menu, "Escape in the world opens the options menu");
+        frame(&mut c, (480, 300), false, true);
+        assert!(!c.options_menu, "Escape closes the options menu");
+    }
+
+    /// With a panel open, Escape closes the panel instead of opening the menu.
+    #[test]
+    fn escape_closes_an_open_panel_first() {
+        let mut c = world();
+        c.panel = 1;
+        frame(&mut c, (480, 300), false, true);
+        assert_eq!(c.panel, 0, "Escape closes the inventory panel");
+        assert!(!c.options_menu, "and does not open the options menu");
+        frame(&mut c, (480, 300), false, true);
+        assert!(c.options_menu, "the next Escape opens the menu");
+    }
+
+    /// LOG OUT (282..312) sends M_LOGOUT sub 1 — the world-logout flavour that
+    /// keeps the account binding — and lands on the character selection screen.
+    #[test]
+    fn logout_returns_to_selection() {
+        let mut c = world();
+        c.options_menu = true;
+        frame(&mut c, (480, 295), true, false);
+        assert!(!c.options_menu, "the menu closes on logout");
+        assert_eq!(c.scene, Scene::Selection, "LOG OUT lands on character selection");
+        let f = sent(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_LOGOUT && p.first() == Some(&1)),
+            "M_LOGOUT must carry sub 1 (world logout), got {f:?}"
+        );
+    }
+
+    /// EXIT GAME (322..352) raises the quit flag; the targets stop the app.
+    #[test]
+    fn exit_game_raises_the_quit_flag() {
+        let mut c = world();
+        c.options_menu = true;
+        frame(&mut c, (480, 335), true, false);
+        assert!(c.quit, "EXIT GAME raises the quit flag");
+    }
+
+    /// RESUME (242..272) just closes the menu — no wire frame, no scene change.
+    #[test]
+    fn resume_closes_without_leaving() {
+        let mut c = world();
+        c.options_menu = true;
+        frame(&mut c, (480, 255), true, false);
+        assert!(!c.options_menu, "RESUME closes the menu");
+        assert!(c.tx.is_empty(), "RESUME must not send anything");
+        assert_eq!(c.scene, Scene::World, "RESUME stays in the world");
+    }
+
+    /// One frame with a single finger contact at (x, y) — the touch path for
+    /// the button cluster (phones have no Escape key).
+    fn frame_touch(c: &mut Client, x: i32, y: i32) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: 480,
+            mouse_y: 300,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: vec![Touch { id: 1, x, y, down: true }],
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    /// OPT (926,440) is the touch path for Escape: tap opens the options menu,
+    /// tap again closes it.
+    #[test]
+    fn opt_button_toggles_the_options_menu() {
+        let mut c = world();
+        frame_touch(&mut c, BTN_OPT.0, BTN_OPT.1);
+        assert!(c.options_menu, "the OPT touch button opens the options menu");
+        frame_touch(&mut c, BTN_OPT.0, BTN_OPT.1);
+        assert!(!c.options_menu, "tapping OPT again closes it");
     }
 }

@@ -546,6 +546,12 @@ fn main() {
                 t.down = false;
             }
 
+            // options-menu EXIT GAME: finish this frame's blit, then leave
+            // the loop — the socket close saves the character server-side
+            if a.client.quit {
+                a.running = false;
+            }
+
             rasterize(&mut a.fb, VW, VH, &d, &a.font, &a.images);
 
             // blit to client area

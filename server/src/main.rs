@@ -500,6 +500,29 @@ impl World {
         self.slot_account.remove(&slot);
     }
 
+    /// In-world LOG OUT (options menu): the character leaves the world —
+    /// saved + dropped from the sim — while the socket KEEPS its account
+    /// binding, so the selection screen lists this account's characters
+    /// again. Replies M_CREA_LIST (the client flips to Selection).
+    fn world_logout(&mut self, slot: u32) {
+        let pid = self.client_pid(slot);
+        if pid != 0 {
+            if let Some(pl) = self.sim.player(pid) {
+                if pl.bot.is_none() {
+                    if let (Some(saves), Some(cs)) = (&self.saves, self.sim.char_snapshot(pid)) {
+                        if let Err(e) = saves.save(&cs) {
+                            eprintln!("[db] save {name}: {e}", name = pl.name);
+                        }
+                    }
+                }
+                println!("[world] {} logged out to selection (level {})", pl.name, pl.level);
+            }
+            self.sim.remove_player(pid);
+        }
+        let owner = self.slot_account.get(&slot).cloned();
+        self.crea_list_reply(slot, 0, owner.as_deref());
+    }
+
     // ----- inbound actions ---------------------------------------------------
     fn handle(&mut self, slot: u32, id: u16, p: &[u8]) {
         if id == M_DISCONNECT {
@@ -535,9 +558,19 @@ impl World {
             return;
         }
         if id == M_LOGOUT {
-            // Selection screen LOG OUT: drop this socket's account.
-            self.slot_account.remove(&slot);
-            println!("[auth] slot {slot}: logged out");
+            let mut r = R::new(p);
+            let sub = r.u8();
+            if sub == 1 {
+                // In-world options-menu LOG OUT: leave the world back to the
+                // character selection screen — save + drop the entity, keep
+                // the account binding, reply the refreshed list so the screen
+                // renders without a second request.
+                self.world_logout(slot);
+            } else {
+                // Selection screen LOG OUT: drop this socket's account.
+                self.slot_account.remove(&slot);
+                println!("[auth] slot {slot}: logged out");
+            }
             return;
         }
         if id == M_PING {
@@ -1592,6 +1625,39 @@ mod tests {
         c.rmb_edge = true;
         c.update(1.0 / 60.0);
         assert_eq!(c.panel, 10, "RMB on the corpse must open the loot panel");
+    }
+
+    #[test]
+    fn world_logout_drops_the_character_and_refreshes_the_list() {
+        let mut h = Harness::new("worldlogout");
+        // alice registers and puts her character in the world
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        assert!(h.auth_result().unwrap().0);
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        assert!(
+            h.world.sim.players.iter().any(|p| p.net_slot == 1),
+            "the character must be in the world"
+        );
+        // options-menu LOG OUT (M_LOGOUT sub 1): the entity is saved + dropped,
+        // the account binding survives, and the list reply comes back
+        h.send(1, M_LOGOUT, vec![1]);
+        assert!(
+            !h.world.sim.players.iter().any(|p| p.net_slot == 1),
+            "world logout must drop the character from the world"
+        );
+        assert!(
+            h.world.slot_account.contains_key(&1),
+            "world logout must keep the account binding"
+        );
+        assert_eq!(h.lists(), vec![vec!["alicechar".to_string()]]);
+        // re-join: a fresh spawn (the old entity is gone, the save survived)
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.drain();
+        assert!(
+            h.world.sim.players.iter().any(|p| p.net_slot == 1),
+            "re-join must spawn the character fresh"
+        );
     }
 
     fn crea_payload_gm(name: &str) -> Vec<u8> {

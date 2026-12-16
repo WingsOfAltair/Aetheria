@@ -54,7 +54,10 @@ pub const M_CREA_DEL: u16 = 44; // c->s (delete a saved character; replies M_CRE
 pub const M_LOGIN: u16 = 45; // c->s (account sign-in: u8 sub, user strf(24), pass strf(32))
 pub const M_REGISTER: u16 = 46; // c->s (account sign-up: + confirm strf(32))
 pub const M_AUTH_RESULT: u16 = 47; // s->c (u8 sub, u8 ok, u8 code, user strf(24), msg strf(48))
-pub const M_LOGOUT: u16 = 48; // c->s (clear the socket's account; empty payload)
+pub const M_LOGOUT: u16 = 48; // c->s (u8 sub: 0 = drop the socket's account;
+                              // 1 = world log-out — save + drop the character
+                              // back to selection, keep the account, reply
+                              // M_CREA_LIST)
 pub const M_CREA_ERR: u16 = 49; // s->c (creation request rejected: reason strf(64))
 pub const M_MOUNT: u16 = 50; // c->s (u8 mount id: 0 = dismount, 1.. = MOUNTS id)
 pub const M_RUN: u16 = 51; // c->s (u8 0/1: run toggle — doubles walking speed on
