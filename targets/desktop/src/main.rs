@@ -186,6 +186,11 @@ fn vk_map(vk: u32) -> Option<u32> {
         0x53 => Some(115), // S
         0x54 => Some(116), // T
         0x59 => Some(121), // Y
+        0x50 => Some(112), // P (party panel)
+        0x43 => Some(99), // C (craft panel)
+        0x42 => Some(98), // B (build panel)
+        0x4C => Some(108), // L (loot sweep)
+        0x57 => Some(119), // W (walk forward)
         0x4D => Some(109), // M (ride/dismount cycle)
         0x10 => Some(16), // SHIFT (run toggle)
         0x31 => Some(49), // 1
@@ -580,5 +585,19 @@ fn main() {
         }
 
         DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vk_map;
+
+    #[test]
+    fn hotkey_panel_keys_are_mapped() {
+        assert_eq!(vk_map(0x50), Some(112)); // P — party panel
+        assert_eq!(vk_map(0x43), Some(99)); // C — craft panel
+        assert_eq!(vk_map(0x42), Some(98)); // B — build panel
+        assert_eq!(vk_map(0x4C), Some(108)); // L — loot sweep
+        assert_eq!(vk_map(0x57), Some(119)); // W — walk forward
     }
 }

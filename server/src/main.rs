@@ -22,7 +22,8 @@ use lf_net::{
     M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_CREA_REQ, M_CREA_SEL,
     M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT,
     M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT,
-    M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_RUN, M_LOOT, M_LOOT_BAG, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
+    M_PARTY_INVITE, M_PARTY_INV_RES, M_PARTY_KICK, M_PARTY_LEAVE, M_PARTY_REQ, M_PARTY_RES, M_PARTY_STATE, M_PING, M_RUN, M_LOOT,
+    M_LOOT_BAG, M_LOOT_ROLL, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ,
     M_SHOP_BUY, M_SHOP_SELL,
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
@@ -67,6 +68,9 @@ struct World {
     /// last-encoded loot-bag fingerprint (id, item count) per bag — the ENT_UPD
     /// bag section rides a dirty flag so an unchanged bag set costs one byte
     bag_fp: Vec<(u32, u16)>,
+    /// last-broadcast party snapshot generation — M_PARTY_STATE only rides the
+    /// wire when the party/invite/request set actually changed
+    last_party_ver: u32,
     tick_n: u64,
 }
 
@@ -359,6 +363,8 @@ impl World {
                 for f in self.encode_full_for(slot, old) {
                     self.send(slot, &f);
                 }
+                let ps = self.encode_party_state();
+                self.send(slot, &ps);
                 return;
             }
             // switching characters on a live socket: save + drop the old
@@ -390,6 +396,8 @@ impl World {
             for f in self.encode_full_for(slot, pid) {
                 self.send(slot, &f);
             }
+            let ps = self.encode_party_state();
+            self.send(slot, &ps);
             println!("[world] {name} re-joined: slot {slot} takes over slot {old_slot}");
             self.kick(old_slot, "rejoined from another session");
             return;
@@ -446,6 +454,8 @@ impl World {
         for f in self.encode_full_for(slot, pid) {
             self.send(slot, &f);
         }
+        let ps = self.encode_party_state();
+        self.send(slot, &ps);
     }
 
     fn kick(&mut self, slot: u32, reason: &str) {
@@ -619,6 +629,23 @@ impl World {
             M_QUEST_ABANDON => Action::QuestAbandon(r.strf(24)),
             M_PARTY_INVITE => Action::PartyInvite(r.u32()),
             M_PARTY_LEAVE => Action::PartyLeave,
+            M_PARTY_REQ => Action::PartyReq(r.u32()),
+            M_PARTY_RES => {
+                let who = r.u32();
+                let ok = r.u8();
+                Action::PartyRes(who, ok)
+            }
+            M_PARTY_INV_RES => {
+                let inviter = r.u32();
+                let ok = r.u8();
+                Action::PartyInvRes(inviter, ok)
+            }
+            M_PARTY_KICK => Action::PartyKick(r.u32()),
+            M_LOOT_ROLL => {
+                let roll_id = r.u32();
+                let rule = r.u8();
+                Action::LootRoll(roll_id, rule)
+            }
             M_CHAT => Action::Chat(String::from_utf8_lossy(p).into_owned()),
             M_GM_SPAWN_BOT => Action::GmSpawn(r.u8(), r.strf(20), r.u8(), r.u8(), r.u16()),
             M_GM_KICK_BOT => Action::GmKick(r.u32()),
@@ -783,6 +810,31 @@ impl World {
         frame_vec(M_FULL, w)
     }
 
+    /// M_PARTY_STATE — one snapshot of every world player's party: the anchor,
+    /// the members, the join requests and the invites, keyed by target. One
+    /// broadcast per party_ver bump instead of a frame per member change; the
+    /// client replaces its whole party table with it.
+    fn encode_party_state(&self) -> Vec<u8> {
+        let mut w = W::new();
+        w.u16(self.sim.players.len() as u16);
+        for p in &self.sim.players {
+            w.u32(p.id);
+            w.u32(p.party);
+            // the anchor: the party id when a party exists, the player themself
+            // when solo — the client folds invites/reqs against it
+            w.u32(if p.party != 0 { p.party } else { p.id });
+            w.u32(p.invites.len() as u32);
+            for r in &p.invites {
+                w.u32(*r);
+            }
+            w.u32(p.reqs.len() as u32);
+            for r in &p.reqs {
+                w.u32(*r);
+            }
+        }
+        frame_vec(M_PARTY_STATE, w)
+    }
+
     fn encode_full_for(&mut self, slot: u32, pid: u32) -> Vec<Vec<u8>> {
         let zone = self.sim.player(pid).map(|p| p.zone).unwrap_or(0);
         let mut out = self.encode_zone_bundle(zone);
@@ -824,6 +876,12 @@ impl World {
             w.u8(p.mount);
             w.u8(p.running as u8);
             w.u8(p.anim);
+            // ability cooldowns + party id: the client mirrors ab_cd for the
+            // HUD countdown and party for the party panel
+            for cd in &p.ab_cd {
+                w.f32(*cd);
+            }
+            w.u32(p.party);
         }
         w.u32(self.sim.monsters.len() as u32);
         for m in &self.sim.monsters {
@@ -901,6 +959,17 @@ impl World {
             ev.encode(&mut p);
             let mut f = Vec::new();
             encode_frame(M_EVT, &p, &mut f);
+            for (slot, tx) in clients {
+                if self.client_pid(*slot) != 0 {
+                    let _ = tx.send(WMsg::Frame(f.clone()));
+                }
+            }
+        }
+        // party snapshot: broadcast only when the party/invite/request set
+        // changed since the last broadcast (party_ver bumps on every change)
+        if self.sim.party_ver != self.last_party_ver {
+            self.last_party_ver = self.sim.party_ver;
+            let f = self.encode_party_state();
             for (slot, tx) in clients {
                 if self.client_pid(*slot) != 0 {
                     let _ = tx.send(WMsg::Frame(f.clone()));
@@ -1098,12 +1167,15 @@ fn client_loop(stream: TcpStream, world: Arc<Mutex<World>>, in_tx: Sender<Inboun
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     match ws::ws_upgrade(&mut stream) {
         Ok(()) => {}
-        Err((path, _raw)) => {
-            serve_http(&mut stream, &path, &web_root);
-            return;
-        }
-        Err((e, _)) => {
-            eprintln!("[net] slot {slot}: handshake error: {e}");
+        // Some(raw): the head parsed but carried no websocket key — a plain
+        // HTTP request, so serve it from web\dist. None: a handshake/read
+        // failure — the string is the error itself, so log it.
+        Err((msg, raw)) => {
+            if raw.is_some() {
+                serve_http(&mut stream, &msg, &web_root);
+            } else {
+                eprintln!("[net] slot {slot}: handshake error: {msg}");
+            }
             return;
         }
     }
@@ -1198,6 +1270,7 @@ fn main() {
         slot_zone: HashMap::new(),
         slot_account: HashMap::new(),
         bag_fp: Vec::new(),
+        last_party_ver: 0,
         tick_n: 0,
     }));
     let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap_or_else(|e| {
@@ -1260,9 +1333,10 @@ mod tests {
                 saves,
                 world_version: 0,
                 clients: HashMap::new(),
-                slot_zone: HashMap::new(),
                 slot_account: HashMap::new(),
+                slot_zone: HashMap::new(),
                 bag_fp: Vec::new(),
+                last_party_ver: 0,
                 tick_n: 0,
             };
             for slot in [1u32, 2, 3, 4, 5, 6] {
@@ -1592,6 +1666,7 @@ mod tests {
             // player record
             r.u32(); r.strf(32); r.u8(); r.u32(); r.u8(); r.f32(); r.f32();
             r.u16(); r.u16(); r.u16(); r.u16(); r.u32(); r.u32(); r.f32(); r.u8(); r.u32(); r.u8(); r.u8(); r.u8(); r.u8();
+            r.f32(); r.f32(); r.f32(); r.u32(); // ab_cd[3] + party
         }
         for _ in 0..r.u32() {
             // monster record
@@ -1672,5 +1747,169 @@ mod tests {
             w.u16(50); // creation stats — derived server-side
         }
         w.into_vec()
+    }
+
+    /// the party snapshot rides a dirty flag: sent on every join and on every
+    /// party_ver bump (invite, answer, leave) — never on an idle tick
+    #[test]
+    fn party_state_broadcasts_on_changes_and_not_on_idle_ticks() {
+        let mut h = Harness::new("partystate");
+        h.send(1, M_CREA_REQ, crea_payload_gm("anker"));
+        h.send(1, M_LOGIN, auth_payload("anker", "anker@pass1"));
+        h.send(1, M_CREA_SEL, sel_payload());
+        let mut n = 0;
+        for (id, _) in h.drain() {
+            if id == M_PARTY_STATE {
+                n += 1;
+            }
+        }
+        assert_eq!(n, 1, "the join carries the party snapshot");
+        // idle ticks carry nothing
+        for _ in 0..3 {
+            let clients = h.world.clients.clone();
+            h.world.tick(&clients);
+        }
+        let idle = h.drain();
+        assert!(idle.iter().all(|(id, _)| *id != M_PARTY_STATE), "idle ticks carry no snapshot");
+        // a second character joins in the same zone as anker
+        h.send(2, M_CREA_REQ, crea_payload_gm("bracket"));
+        h.send(2, M_LOGIN, auth_payload("bracket", "bracket@pass1"));
+        h.send(2, M_CREA_SEL, sel_payload());
+        let mut n2 = 0;
+        for (id, _) in h.drain() {
+            if id == M_PARTY_STATE {
+                n2 += 1;
+            }
+        }
+        assert_eq!(n2, 1, "the second join carries the snapshot too");
+        // anker invites bracket (same zone, 2 tiles apart)
+        let anker = h.world.sim.players.iter().find(|p| p.name == "anker").unwrap().id;
+        let bracket = h.world.sim.players.iter().find(|p| p.name == "bracket").unwrap().id;
+        let (zone, ax, ay) = {
+            let p = h.world.sim.player(anker).unwrap();
+            (p.zone, p.x, p.y)
+        };
+        {
+            let pb = h.world.sim.player_mut(bracket).unwrap();
+            pb.zone = zone;
+            pb.x = ax + 2.0;
+            pb.y = ay;
+        }
+        let mut w = W::new();
+        w.u32(bracket);
+        h.send(1, M_PARTY_INVITE, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_PARTY_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("the invite bumped party_ver -> one snapshot");
+        let mut r = R::new(&p);
+        let cnt = r.u16();
+        assert_eq!(cnt, 2, "both players are in the snapshot");
+        for _ in 0..cnt {
+            let _id = r.u32();
+            let _party = r.u32();
+            let _anchor = r.u32();
+            let ninv = r.u32();
+            for _ in 0..ninv {
+                let _r = r.u32();
+            }
+            let nreq = r.u32();
+            for _ in 0..nreq {
+                let _r = r.u32();
+            }
+        }
+        // one more idle tick: still nothing
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        let after = h.drain();
+        assert!(after.iter().all(|(id, _)| *id != M_PARTY_STATE), "an unchanged set re-broadcasts nothing");
+    }
+
+    /// kick + leader-only answers: the leader drops a member (member goes
+    /// solo), a member's kick is refused, a request aimed at a member rides
+    /// the leader's list, and only the leader's answer folds the requester in
+    #[test]
+    fn party_kick_and_leader_only_answers() {
+        let mut h = Harness::new("partykick");
+        h.send(1, M_CREA_REQ, crea_payload_gm("anker"));
+        h.send(1, M_LOGIN, auth_payload("anker", "anker@pass1"));
+        h.send(1, M_CREA_SEL, sel_payload());
+        h.send(2, M_CREA_REQ, crea_payload_gm("bracket"));
+        h.send(2, M_LOGIN, auth_payload("bracket", "bracket@pass1"));
+        h.send(2, M_CREA_SEL, sel_payload());
+        h.send(3, M_CREA_REQ, crea_payload_gm("bolt"));
+        h.send(3, M_LOGIN, auth_payload("bolt", "bolt@pass1"));
+        h.send(3, M_CREA_SEL, sel_payload());
+        h.drain(); // the three join snapshots
+        let anker = h.world.sim.players.iter().find(|p| p.name == "anker").unwrap().id;
+        let bracket = h.world.sim.players.iter().find(|p| p.name == "bracket").unwrap().id;
+        let bolt = h.world.sim.players.iter().find(|p| p.name == "bolt").unwrap().id;
+        let (zone, ax, ay) = {
+            let p = h.world.sim.player(anker).unwrap();
+            (p.zone, p.x, p.y)
+        };
+        {
+            let pb = h.world.sim.player_mut(bracket).unwrap();
+            pb.zone = zone;
+            pb.x = ax + 2.0;
+            pb.y = ay;
+        }
+        // anker invites bracket; bracket accepts — anker leads the party
+        let mut w = W::new();
+        w.u32(bracket);
+        h.send(1, M_PARTY_INVITE, w.into_vec());
+        let mut w = W::new();
+        w.u32(anker);
+        w.u8(1);
+        h.send(2, M_PARTY_INV_RES, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert_eq!(h.world.sim.player(anker).unwrap().party, anker, "the leader anchors the party");
+        assert_eq!(h.world.sim.player(bracket).unwrap().party, anker, "the invitee joined");
+        // bolt asks bracket (a member) for a spot: the request rides the leader
+        let mut w = W::new();
+        w.u32(bracket);
+        h.send(3, M_PARTY_REQ, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert!(
+            h.world.sim.player(anker).unwrap().reqs.contains(&bolt),
+            "the request rides the leader's list, not the member's"
+        );
+        // a member answering a request does nothing (only the leader answers)
+        let mut w = W::new();
+        w.u32(bolt);
+        w.u8(1);
+        h.send(2, M_PARTY_RES, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert_eq!(h.world.sim.player(bolt).unwrap().party, 0, "a member's answer is refused");
+        // the leader answers: bolt joins the party
+        let mut w = W::new();
+        w.u32(bolt);
+        w.u8(1);
+        h.send(1, M_PARTY_RES, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert_eq!(h.world.sim.player(bolt).unwrap().party, anker, "the leader's answer folds the requester in");
+        // a member cannot kick: bracket tries to kick anker
+        let mut w = W::new();
+        w.u32(anker);
+        h.send(2, M_PARTY_KICK, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert_eq!(h.world.sim.player(anker).unwrap().party, anker, "a member's kick does nothing");
+        // the leader kicks the member: bracket goes solo
+        let mut w = W::new();
+        w.u32(bracket);
+        h.send(1, M_PARTY_KICK, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        assert_eq!(h.world.sim.player(bracket).unwrap().party, 0, "the leader's kick drops the member");
     }
 }

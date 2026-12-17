@@ -16,6 +16,7 @@ pub const DT: f32 = 1.0 / SIM_HZ as f32;
 pub const ZONE_COUNT: usize = 17; // 1 overworld + 4 dungeons x 4 floors
 pub const MAX_PLAYERS: usize = 24;
 pub const GROUND_TTL: f32 = 180.0;
+pub const LOOT_ROLL_DUR: f32 = 15.0; // party loot-roll window length (seconds)
 pub const MON_RESPAWN: f32 = 20.0;
 pub const BOSS_RESPAWN: f32 = 300.0;
 pub const PLAYER_R: f32 = 0.35;
@@ -75,6 +76,11 @@ pub enum Action {
     QuestAbandon(String),
     PartyInvite(u32),
     PartyLeave,
+    PartyReq(u32), // target player id: "let me into your party"
+    PartyRes(u32, u8), // anchor answers a request: who, ok
+    PartyInvRes(u32, u8), // invitee answers an invite: inviter, ok
+    PartyKick(u32), // leader drops a member from the party: pid
+    LootRoll(u32, u8), // roll id + rule (0 NEED 1 GREED 2 OFFSPEC 3 PASS)
     Chat(String),
     GmSpawn(u8, String, u8, u8, u16), // mode, name, cls(255 rand), style(255 rand), level(0 rand)
     GmKick(u32),
@@ -143,6 +149,10 @@ pub struct Player {
     pub gm: bool,
     pub tier: u32, // premium account tier: 0 free, 1 gold, 2 platinum, 3 diamond
     pub party: u32,
+    /// pending invites this player issued (anchor view: leader or solo inviter)
+    pub invites: Vec<u32>,
+    /// pending join requests aimed at this player (leader or solo anchor)
+    pub reqs: Vec<u32>,
     pub trade: Option<TradeState>,
     pub anim: u8,
     pub anim_t: f32,
@@ -207,6 +217,8 @@ impl Player {
             gm,
             tier: 0,
             party: 0,
+            invites: Vec::new(),
+            reqs: Vec::new(),
             trade: None,
             anim: 0,
             anim_t: 0.0,
@@ -323,6 +335,22 @@ pub struct LootBag {
     pub items: Vec<Item>,
 }
 
+/// An open party loot-roll window: one item from a party kill, rolled by the
+/// party (NEED / GREED / OFFSPEC / PASS, d100). Resolves early when every
+/// living member has rolled, or at the deadline; nobody rolling leaves the
+/// item on the ground as a normal pile.
+pub struct LootRoll {
+    pub id: u32,
+    pub party: u32,
+    pub zone: u32,
+    pub x: f32,
+    pub y: f32,
+    pub item: Item,
+    pub deadline: f32,
+    /// (pid, rule 0=NEED 1=GREED 2=OFFSPEC 3=PASS, d100 roll)
+    pub rolls: Vec<(u32, u8, u32)>,
+}
+
 pub struct Proj {
     pub x: f32,
     pub y: f32,
@@ -405,6 +433,10 @@ pub struct WorldSim {
     pub projs: Vec<Proj>,
     pub ground: Vec<GroundItem>,
     pub bags: Vec<LootBag>,
+    /// open party loot-roll windows (NEED/GREED/OFFSPEC/PASS from party kills)
+    pub loot_rolls: Vec<LootRoll>,
+    /// bumped on every party change; the server broadcasts M_PARTY_STATE on change
+    pub party_ver: u32,
     pub buildings: Vec<Building>,
     pub npcs: Vec<Npc>,
     pub auction: Vec<Listing>,
@@ -453,6 +485,8 @@ impl WorldSim {
             projs: Vec::new(),
             ground: Vec::new(),
             bags: Vec::new(),
+            loot_rolls: Vec::new(),
+            party_ver: 0,
             buildings: Vec::new(),
             npcs: Vec::new(),
             auction: Vec::new(),
@@ -768,6 +802,13 @@ impl WorldSim {
                 m.target = 0;
             }
         }
+        // the leaver may have been an anchor, or been named in someone's
+        // reqs / invites — drop the stale lists and refresh the snapshot
+        for q in &mut self.players {
+            q.reqs.retain(|r| *r != id);
+            q.invites.retain(|r| *r != id);
+        }
+        self.party_ver += 1;
     }
 
     pub fn add_action(&mut self, pid: u32, a: Action) {
@@ -1071,6 +1112,7 @@ impl WorldSim {
         self.step_nodes();
         self.step_buildings();
         self.step_listings();
+        self.step_loot_rolls();
         self.step_boss_cycle();
         self.step_respawns();
         crate::sim_bot::bot_tick(self);
@@ -1137,9 +1179,12 @@ impl WorldSim {
             Action::QuestAccept(k) => self.with_player(i, |sim, p| crate::sim_quest::do_accept(sim, p, &k)),
             Action::QuestAbandon(k) => self.with_player(i, |sim, p| crate::sim_quest::do_abandon(sim, p, &k)),
             Action::PartyInvite(pid) => self.do_party_invite(i, pid),
-            Action::PartyLeave => {
-                self.players[i].party = 0;
-            }
+            Action::PartyLeave => self.do_party_leave(i),
+            Action::PartyReq(target) => self.do_party_req(i, target),
+            Action::PartyRes(who, ok) => self.do_party_res(i, who, ok),
+            Action::PartyInvRes(inviter, ok) => self.do_party_inv_res(i, inviter, ok),
+            Action::PartyKick(pid) => self.do_party_kick(i, pid),
+            Action::LootRoll(id, rule) => self.do_loot_roll(i, id, rule),
             Action::Chat(t) => self.do_chat(i, t),
             Action::GmSpawn(mode, name, cls, style, level) => {
                 let gm = self.players[i].gm;
@@ -1278,6 +1323,10 @@ impl WorldSim {
         }
     }
 
+    /// M_PARTY_INVITE — the inviter offers the target a spot. The invite lands
+    /// on the inviter's anchor's list (a solo inviter is its own anchor; party
+    /// id == anchor pid keeps the wire simple); the invitee answers with
+    /// M_PARTY_INV_RES.
     fn do_party_invite(&mut self, i: usize, pid: u32) {
         let a = self.players[i].id;
         let (an, bn) = match (self.player(a), self.player(pid)) {
@@ -1289,12 +1338,235 @@ impl WorldSim {
                 return;
             }
         };
-        for id in [a, pid] {
-            if let Some(q) = self.player_mut(id) {
-                q.party = a;
+        // anchor: the leader of the inviter's party, or the inviter themself
+        let anchor = if self.players[i].party != 0 { self.players[i].party } else { a };
+        if self.players[i].party != anchor {
+            self.players[i].party = anchor;
+        }
+        if self.player(pid).map(|b| b.party == anchor).unwrap_or(false) {
+            self.ev(SimEvent::System { text: format!("{} is already in the party.", bn) });
+            return;
+        }
+        if let Some(q) = self.player_mut(anchor) {
+            if !q.invites.contains(&pid) {
+                q.invites.push(pid);
             }
         }
-        self.ev(SimEvent::System { text: format!("{} and {} form a party.", an, bn) });
+        self.party_ver += 1;
+        self.ev(SimEvent::System { text: format!("{} invited {} to a party.", an, bn) });
+    }
+
+    /// M_PARTY_LEAVE — drop the party, and clear the stale reqs/invites that
+    /// named the leaver (they were aimed at an anchor that no longer leads it).
+    fn do_party_leave(&mut self, i: usize) {
+        let me = self.players[i].id;
+        self.players[i].party = 0;
+        for q in self.players.iter_mut() {
+            q.reqs.retain(|r| *r != me);
+            q.invites.retain(|r| *r != me);
+        }
+        self.party_ver += 1;
+        self.ev(SimEvent::System { text: "You left the party.".into() });
+    }
+
+    /// M_PARTY_REQ — "let me into your party": the requester asks the target
+    /// (the anchor of their party, or solo) to take them in. The request lands
+    /// on the target's party leader's reqs list (the target themself when
+    /// solo) — only the leader answers join requests, with M_PARTY_RES.
+    fn do_party_req(&mut self, i: usize, target: u32) {
+        let me = self.players[i].id;
+        let (mn, tn) = match (self.player(me), self.player(target)) {
+            (Some(a), Some(b)) if a.zone == b.zone => (a.name.clone(), b.name.clone()),
+            _ => {
+                self.ev(SimEvent::System { text: "That player is not in your zone.".into() });
+                return;
+            }
+        };
+        // the request rides the target's party leader (party id == anchor pid);
+        // a solo target is its own anchor
+        let tparty = self.player(target).map(|p| p.party).unwrap_or(0);
+        let anchor = if tparty != 0 { tparty } else { target };
+        if let Some(q) = self.player_mut(anchor) {
+            if !q.reqs.contains(&me) {
+                q.reqs.push(me);
+            }
+        }
+        self.party_ver += 1;
+        self.ev(SimEvent::System { text: format!("{} asked {} for an invite.", mn, tn) });
+    }
+
+    /// M_PARTY_RES — the anchor answers a join request (who, ok). The request
+    /// drops off the list either way; an accept folds the requester into the
+    /// anchor's party (solo anchor: their own pid).
+    fn do_party_res(&mut self, i: usize, who: u32, ok: u8) {
+        let me = self.players[i].id;
+        // only the party leader answers: requests ride the leader's list, and a
+        // member answering one would fold the requester into a party they don't
+        // lead (party id == anchor pid: the leader's party is their own id)
+        if self.players[i].party != 0 && self.players[i].party != me {
+            self.ev(SimEvent::System { text: "Only the party leader can answer join requests.".into() });
+            return;
+        }
+        if let Some(q) = self.player_mut(me) {
+            q.reqs.retain(|r| *r != who);
+        }
+        let (mn, wn) = match (self.player(me), self.player(who)) {
+            (Some(a), Some(b)) => (a.name.clone(), b.name.clone()),
+            _ => return, // the requester is gone: the list drop above is enough
+        };
+        if ok != 0 {
+            let anchor = if self.players[i].party != 0 { self.players[i].party } else { me };
+            if self.players[i].party != anchor {
+                self.players[i].party = anchor;
+            }
+            if let Some(q) = self.player_mut(who) {
+                q.party = anchor;
+            }
+            self.party_ver += 1;
+            self.ev(SimEvent::System { text: format!("{} joined {}'s party.", wn, mn) });
+        } else {
+            self.party_ver += 1;
+            self.ev(SimEvent::System { text: format!("{} declined {}'s request.", mn, wn) });
+        }
+    }
+
+    /// M_PARTY_INV_RES — the invitee answers an invite (inviter, ok). The
+    /// answer clears the invite off the inviter's list either way; an accept
+    /// folds the invitee into the inviter's party (solo inviter: their own pid).
+    fn do_party_inv_res(&mut self, i: usize, inviter: u32, ok: u8) {
+        let me = self.players[i].id;
+        if let Some(q) = self.player_mut(inviter) {
+            q.invites.retain(|r| *r != me);
+        }
+        let (mn, inn) = match (self.player(me), self.player(inviter)) {
+            (Some(a), Some(b)) => (a.name.clone(), b.name.clone()),
+            _ => return,
+        };
+        if ok != 0 {
+            let iparty = self.player(inviter).map(|p| p.party).unwrap_or(0);
+            let anchor = if iparty != 0 { iparty } else { inviter };
+            if let Some(q) = self.player_mut(inviter) {
+                q.party = anchor;
+            }
+            if let Some(q) = self.player_mut(me) {
+                q.party = anchor;
+            }
+            self.party_ver += 1;
+            self.ev(SimEvent::System { text: format!("{} joined {}'s party.", mn, inn) });
+        } else {
+            self.party_ver += 1;
+            self.ev(SimEvent::System { text: format!("{} declined {}'s invite.", mn, inn) });
+        }
+    }
+
+    /// M_PARTY_KICK — the leader drops one member from the party: the member
+    /// goes solo, and stale reqs/invites naming them clear (as on leave). Only
+    /// the leader kicks (party id == anchor pid: the leader's party is their
+    /// own id), and the leader cannot kick themself — that is a leave.
+    fn do_party_kick(&mut self, i: usize, pid: u32) {
+        let me = self.players[i].id;
+        if self.players[i].party == 0 || self.players[i].party != me {
+            self.ev(SimEvent::System { text: "Only the party leader can kick.".into() });
+            return;
+        }
+        let kn = match self.player_mut(pid) {
+            Some(t) if pid != me && t.party == me => {
+                t.party = 0;
+                t.name.clone()
+            }
+            _ => {
+                self.ev(SimEvent::System { text: "No such party member.".into() });
+                return;
+            }
+        };
+        for q in self.players.iter_mut() {
+            q.reqs.retain(|r| *r != pid);
+            q.invites.retain(|r| *r != pid);
+        }
+        self.party_ver += 1;
+        self.ev(SimEvent::System { text: format!("{} was kicked from the party.", kn) });
+    }
+
+    /// M_LOOT_ROLL — a party member rolls on an open loot window (rule, d100).
+    /// One roll per member (re-roll replaces); the window resolves early once
+    /// every living member in the roll's zone has rolled, or at the deadline.
+    fn do_loot_roll(&mut self, i: usize, roll_id: u32, rule: u8) {
+        let me = self.players[i].id;
+        let rule = rule.min(3);
+        let ri = match self.loot_rolls.iter().position(|r| r.id == roll_id) {
+            Some(ri) => ri,
+            None => {
+                self.ev(SimEvent::System { text: "No such loot roll.".into() });
+                return;
+            }
+        };
+        let (party, zone) = (self.loot_rolls[ri].party, self.loot_rolls[ri].zone);
+        if party != self.players[i].party || zone != self.players[i].zone {
+            self.ev(SimEvent::System { text: "Only the earning party may roll.".into() });
+            return;
+        }
+        let d100 = 1 + self.rng.range(0, 100);
+        let rolls = &mut self.loot_rolls[ri].rolls;
+        match rolls.iter().position(|(r, _, _)| *r == me) {
+            Some(pi) => rolls[pi] = (me, rule, d100),
+            None => rolls.push((me, rule, d100)),
+        }
+        // early resolve: every living member of the party in the roll's zone
+        let done = self
+            .players
+            .iter()
+            .filter(|q| q.party == party && q.zone == zone && !q.dead)
+            .all(|q| rolls.iter().any(|(r, _, _)| *r == q.id));
+        if done {
+            self.resolve_loot_roll(ri);
+        }
+    }
+
+    /// Resolve one loot roll: NEED > GREED > OFFSPEC (PASS never wins), then
+    /// the highest d100; ties go to the lower pid. The winner's inventory takes
+    /// the item (full inventory: it stays on the ground); nobody rolling leaves
+    /// it on the ground as a normal drop.
+    fn resolve_loot_roll(&mut self, ri: usize) {
+        let roll = self.loot_rolls.remove(ri);
+        let mut scored: Vec<(u8, u32, u32)> = roll
+            .rolls
+            .iter()
+            .filter(|(_, rule, _)| *rule != 3) // PASS claims nothing
+            .map(|(pid, rule, d100)| (4u8 - (*rule).min(3), *d100, *pid))
+            .collect();
+        // best = highest priority, then highest d100, then lowest pid
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        if let Some((_, _, wpid)) = scored.first() {
+            let wpid = *wpid;
+            let mut got = false;
+            if let Some(w) = self.player_mut(wpid) {
+                got = WorldSim::give_item(w, &roll.item);
+            }
+            if got {
+                let wname = self.player(wpid).map(|w| w.name.clone()).unwrap_or_default();
+                crate::sim_quest::on_pickup(self, wpid, &roll.item.key);
+                self.ev(SimEvent::LootDone { id: roll.id, winner: wpid, wname, name: roll.item.name.clone() });
+            } else {
+                // the winner's inventory was full: it stays on the ground
+                self.ground.push(GroundItem { x: roll.x, y: roll.y, item: roll.item.clone(), zone: roll.zone, ttl: GROUND_TTL });
+                self.ev(SimEvent::LootDone { id: roll.id, winner: 0, wname: String::new(), name: roll.item.name.clone() });
+            }
+        } else {
+            // nobody rolled: the item stays on the ground as a normal drop
+            self.ground.push(GroundItem { x: roll.x, y: roll.y, item: roll.item.clone(), zone: roll.zone, ttl: GROUND_TTL });
+            self.ev(SimEvent::LootDone { id: roll.id, winner: 0, wname: String::new(), name: roll.item.name.clone() });
+        }
+    }
+
+    fn step_loot_rolls(&mut self) {
+        let mut ri = 0;
+        while ri < self.loot_rolls.len() {
+            if self.loot_rolls[ri].deadline <= self.t {
+                self.resolve_loot_roll(ri);
+            } else {
+                ri += 1;
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1666,22 +1938,36 @@ impl WorldSim {
         if !pile.is_empty() {
             let jx = m.x + (self.rng.f32() - 0.5) * 1.5;
             let jy = m.y + (self.rng.f32() - 0.5) * 1.5;
-            // one floating name per pile: the best-rarity item in it
-            let mut lname = String::new();
-            let mut lrar = 0u32;
-            let mut lcnt = 0u32;
-            for it in &pile {
-                if it.rarity >= lrar {
-                    lrar = it.rarity;
-                    lname = it.name.clone();
-                    lcnt = it.count;
+            if kparty != 0 {
+                // party kill: the pile becomes loot-roll windows instead of a
+                // bag — one window per item, every living member may roll
+                for it in pile {
+                    let rid = self.next_id;
+                    self.next_id += 1;
+                    self.loot_rolls.push(LootRoll {
+                        id: rid, party: kparty, zone: m.zone, x: jx, y: jy,
+                        item: it.clone(), deadline: self.t + LOOT_ROLL_DUR, rolls: Vec::new(),
+                    });
+                    self.ev(SimEvent::LootOpen { id: rid, party: kparty, name: it.name.clone(), slot: it.slot.map(|s| s as u8).unwrap_or(0), rarity: it.rarity, x: jx, y: jy });
                 }
+            } else {
+                // one floating name per pile: the best-rarity item in it
+                let mut lname = String::new();
+                let mut lrar = 0u32;
+                let mut lcnt = 0u32;
+                for it in &pile {
+                    if it.rarity >= lrar {
+                        lrar = it.rarity;
+                        lname = it.name.clone();
+                        lcnt = it.count;
+                    }
+                }
+                let bid = self.next_id;
+                self.next_id += 1;
+                self.bags.push(LootBag { id: bid, zone: m.zone, x: jx, y: jy, kind: 0, ttl: GROUND_TTL, items: pile });
+                self.ev(SimEvent::Loot { x: jx, y: jy, name: lname, rarity: lrar, count: lcnt });
+                self.ev(SimEvent::BagDrop { id: bid, killer, x: jx, y: jy });
             }
-            let bid = self.next_id;
-            self.next_id += 1;
-            self.bags.push(LootBag { id: bid, zone: m.zone, x: jx, y: jy, kind: 0, ttl: GROUND_TTL, items: pile });
-            self.ev(SimEvent::Loot { x: jx, y: jy, name: lname, rarity: lrar, count: lcnt });
-            self.ev(SimEvent::BagDrop { id: bid, killer, x: jx, y: jy });
         }
         // quest progress
         crate::sim_quest::on_kill(self, killer, &m.key);
@@ -3082,5 +3368,127 @@ mod tests {
         let p = sim.player(bid).unwrap();
         assert!(p.inv.is_empty(), "the bot kept its inventory");
         assert!(p.eq.iter().all(|e| e.is_none()), "the bot kept its gear");
+    }
+
+    // ---- party + loot rolls --------------------------------------------------
+
+    /// two characters in the same zone, 2 tiles apart (invite distance ok)
+    fn party_sim() -> (WorldSim, u32, u32) {
+        let mut sim = WorldSim::new(4242, "party");
+        let a = sim.spawn_player("anker".into(), 0, 1, 0, None);
+        let b = sim.spawn_player("bracket".into(), 0, 1, 0, None);
+        let (zone, ax, ay) = {
+            let pa = sim.player(a).unwrap();
+            (pa.zone, pa.x, pa.y)
+        };
+        {
+            let pb = sim.player_mut(b).unwrap();
+            pb.zone = zone;
+            pb.x = ax + 2.0;
+            pb.y = ay;
+        }
+        (sim, a, b)
+    }
+
+    #[test]
+    fn party_invite_lands_on_the_anchor_and_accept_folds_the_invitee_in() {
+        let (mut sim, a, b) = party_sim();
+        let idx_b = sim.players.iter().position(|p| p.id == b).unwrap();
+        sim.do_party_invite(0, b); // the inviter (index 0) offers b a spot
+        assert_eq!(sim.player(a).unwrap().invites, vec![b]);
+        assert_eq!(sim.player(b).unwrap().party, 0);
+        assert!(sim.party_ver > 0);
+        // the invitee answers: b joins a's party (solo anchor: a's own pid)
+        sim.do_party_inv_res(idx_b, a, 1);
+        assert_eq!(sim.player(b).unwrap().party, a);
+        assert_eq!(sim.player(a).unwrap().party, a);
+        assert!(sim.player(a).unwrap().invites.is_empty(), "the answer cleared the invite");
+    }
+
+    #[test]
+    fn party_request_flow_accept_and_decline() {
+        let (mut sim, a, b) = party_sim();
+        let idx_b = sim.players.iter().position(|p| p.id == b).unwrap();
+        // b asks a for an invite (a is solo -> the request lands on a's list)
+        sim.do_party_req(idx_b, a);
+        assert_eq!(sim.player(a).unwrap().reqs, vec![b]);
+        // a declines: the request drops, nobody joins
+        sim.do_party_res(0, b, 0);
+        assert!(sim.player(a).unwrap().reqs.is_empty());
+        assert_eq!(sim.player(b).unwrap().party, 0);
+        // b asks again, a accepts: b joins a's party
+        sim.do_party_req(idx_b, a);
+        sim.do_party_res(0, b, 1);
+        assert_eq!(sim.player(b).unwrap().party, a);
+        assert_eq!(sim.player(a).unwrap().party, a);
+    }
+
+    #[test]
+    fn loot_roll_need_beats_greed_and_resolves_early() {
+        let (mut sim, a, b) = party_sim();
+        let idx_b = sim.players.iter().position(|p| p.id == b).unwrap();
+        sim.player_mut(a).unwrap().party = a;
+        sim.player_mut(b).unwrap().party = a;
+        let (zone, ax, ay) = {
+            let pa = sim.player(a).unwrap();
+            (pa.zone, pa.x, pa.y)
+        };
+        sim.loot_rolls.push(LootRoll {
+            id: 1, party: a, zone, x: ax, y: ay,
+            item: item("wood"), deadline: sim.t + LOOT_ROLL_DUR, rolls: Vec::new(),
+        });
+        // a rolls GREED; not everyone has rolled yet
+        sim.do_loot_roll(0, 1, 1);
+        assert_eq!(sim.loot_rolls.len(), 1, "one member left to roll");
+        // b rolls NEED -> every member rolled -> early resolve. The rule
+        // priority decides, not d100: NEED beats GREED whatever was rolled.
+        sim.do_loot_roll(idx_b, 1, 0);
+        assert!(sim.loot_rolls.is_empty(), "every member rolled -> resolved");
+        assert_eq!(sim.ground.len(), 0, "the winner's inventory took the item");
+        let inv = &sim.player(b).unwrap().inv;
+        assert!(inv.iter().any(|i| i.key == "wood"), "the NEED winner holds the item: {:?}", inv);
+    }
+
+    #[test]
+    fn loot_roll_nobody_rolling_leaves_a_ground_pile() {
+        let (mut sim, a, b) = party_sim();
+        let idx_b = sim.players.iter().position(|p| p.id == b).unwrap();
+        sim.player_mut(a).unwrap().party = a;
+        sim.player_mut(b).unwrap().party = a;
+        let (zone, ax, ay) = {
+            let pa = sim.player(a).unwrap();
+            (pa.zone, pa.x, pa.y)
+        };
+        sim.loot_rolls.push(LootRoll {
+            id: 1, party: a, zone, x: ax, y: ay,
+            item: item("wood"), deadline: sim.t + LOOT_ROLL_DUR, rolls: Vec::new(),
+        });
+        sim.do_loot_roll(0, 1, 3); // a: PASS
+        sim.do_loot_roll(idx_b, 1, 3); // b: PASS -> resolved, nobody wins
+        assert!(sim.loot_rolls.is_empty());
+        assert_eq!(sim.ground.len(), 1, "the item stays on the ground");
+        assert_eq!(sim.ground[0].item.key, "wood");
+    }
+
+    #[test]
+    fn loot_roll_deadline_resolves_without_everyone() {
+        let (mut sim, a, b) = party_sim();
+        sim.player_mut(a).unwrap().party = a;
+        sim.player_mut(b).unwrap().party = a;
+        let (zone, ax, ay) = {
+            let pa = sim.player(a).unwrap();
+            (pa.zone, pa.x, pa.y)
+        };
+        sim.loot_rolls.push(LootRoll {
+            id: 1, party: a, zone, x: ax, y: ay,
+            item: item("wood"), deadline: sim.t - 1.0, rolls: Vec::new(),
+        });
+        // only a rolls; b never does — the deadline must still resolve it
+        sim.do_loot_roll(0, 1, 0);
+        assert_eq!(sim.loot_rolls.len(), 1, "b has not rolled, no early resolve");
+        sim.step_loot_rolls();
+        assert!(sim.loot_rolls.is_empty(), "the deadline resolved the roll");
+        let inv = &sim.player(a).unwrap().inv;
+        assert!(inv.iter().any(|i| i.key == "wood"), "the only roller won: {:?}", inv);
     }
 }

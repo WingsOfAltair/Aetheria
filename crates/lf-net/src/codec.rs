@@ -64,6 +64,11 @@ pub const M_RUN: u16 = 51; // c->s (u8 0/1: run toggle — doubles walking speed
                            // foot; while ridden it switches the mount's gait)
 pub const M_LOOT: u16 = 52; // c->s (collect nearby ground drops; empty payload)
 pub const M_LOOT_BAG: u16 = 53; // c->s (take one treasure bag's whole pile; u32 bag id)
+pub const M_PARTY_REQ: u16 = 54; // c->s (u32 target: "let me into your party")
+pub const M_PARTY_RES: u16 = 55; // c->s (u32 who, u8 ok: the anchor answers a request)
+pub const M_PARTY_INV_RES: u16 = 56; // c->s (u32 inviter, u8 ok: the invitee answers)
+pub const M_LOOT_ROLL: u16 = 57; // c->s (u32 roll id, u8 rule: 0 NEED 1 GREED 2 OFFSPEC 3 PASS)
+pub const M_PARTY_KICK: u16 = 58; // c->s (u32 pid: the leader drops a member from the party)
 
 // Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
 pub const AUTH_OK: u8 = 0; // signed in
@@ -83,6 +88,8 @@ pub const M_EVT: u16 = 104;
 pub const M_FULL: u16 = 105;
 pub const M_KICK: u16 = 106;
 pub const M_PONG: u16 = 107;
+pub const M_PARTY_STATE: u16 = 108; // s->c (u16 n entries; per player: target, party id,
+                                    // invite anchor, members, requests, invites)
 
 // ---------------------------------------------------------------------------
 // Entity kinds (network)

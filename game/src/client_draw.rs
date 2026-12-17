@@ -14,7 +14,7 @@ use lf_world::{
 use lf_rpg::{abilities, xp_to_next, BUILDS, RECIPES, SHOP_STOCK, QUESTS, can_craft, monster, mount_def};
 use lf_rpg::Recipe;
 
-use super::client::{Client, CItem, CPlayer, Scene, TILE, rarity_color};
+use super::client::{Client, CItem, CPlayer, Scene, TILE, rarity_color, OpenRoll, CPartyRow};
 
 // ---------------------------------------------------------------------------
 // Per-frame input snapshot (targets fill this; ASCII letters/digits pass through)
@@ -178,6 +178,8 @@ pub fn draw_frame(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList)
             world(c, inp, vw, vh, d);
             hud(c, inp, vw, vh, d);
             panel(c, inp, vw, vh, d);
+            loot_roll_window(c, inp, vw, vh, d);
+            party_notices(c, vw, d);
             if c.options_menu {
                 options_menu(c, inp, vw, vh, d);
             }
@@ -365,6 +367,8 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         c.panel = if c.panel == 7 { 0 } else { 7 };
     } else if inp.edge(98) {
         c.panel = if c.panel == 9 { 0 } else { 9 };
+    } else if inp.edge(112) {
+        c.panel = if c.panel == 11 { 0 } else { 11 };
     } else if inp.edge(K_F9) {
         if is_gm(c) {
             c.panel = if c.panel == 8 { 0 } else { 8 };
@@ -446,11 +450,12 @@ const BTN_ATK: (i32, i32, i32) = (850, 440, 36);
 const BTN_USE: (i32, i32, i32) = (926, 506, 27);
 const BTN_MENU: (i32, i32, i32) = (850, 530, 27);
 const BTN_ABC: (i32, i32, i32) = (776, 506, 27);
-// mount / run toggles + loot (World scene only): RIDE above ATK, RUN left of
-// it, LOOT above RUN
+// mount / run toggles + loot + party (World scene only): RIDE above ATK, RUN
+// left of it, LOOT above RUN, PARTY right of RIDE
 const BTN_RIDE: (i32, i32, i32) = (850, 372, 27);
 const BTN_RUN: (i32, i32, i32) = (776, 440, 27);
 const BTN_LOOT: (i32, i32, i32) = (776, 372, 27);
+const BTN_PARTY: (i32, i32, i32) = (926, 372, 27);
 // options-menu entry (World scene only): the touch path for Escape — phones
 // have no keyboard, so OPT opens/closes the menu (Escape is keyboard-only)
 const BTN_OPT: (i32, i32, i32) = (926, 440, 27);
@@ -669,6 +674,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             if c.options_menu { rgba(230, 190, 80, 255) } else if opt_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
         );
         d.textc(BTN_OPT.0, BTN_OPT.1 - 4, "OPT", 1, rgba(230, 232, 250, 255));
+        // PARTY: the party-panel toggle (the touch path for P)
+        let party_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_PARTY.0, BTN_PARTY.1, BTN_PARTY.2));
+        d.circle(BTN_PARTY.0, BTN_PARTY.1, BTN_PARTY.2 as f32, rgba(20, 22, 36, if party_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_PARTY.0, BTN_PARTY.1, BTN_PARTY.2 as f32, 2,
+            // gold while the party panel is open (the button is the panel's toggle)
+            if c.panel == 11 { rgba(230, 190, 80, 255) } else if party_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_PARTY.0, BTN_PARTY.1 - 4, "PARTY", 1, rgba(230, 232, 250, 255));
     }
 
     // ---- button actions ----
@@ -714,6 +728,10 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     if c.scene == Scene::World && tap_hit_c(inp, BTN_OPT.0, BTN_OPT.1, BTN_OPT.2) {
         // OPT toggles the options menu — the touch path for Escape
         c.options_menu = !c.options_menu;
+    }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_PARTY.0, BTN_PARTY.1, BTN_PARTY.2) {
+        // PARTY toggles the party panel — the touch path for P
+        c.panel = if c.panel == 11 { 0 } else { 11 };
     }
 
     // ---- virtual keyboard (name / chat entry) ----
@@ -1547,6 +1565,20 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             rgba(235, 235, 245, 255)
         };
         d.textc(sx, sy - 22, &nm, 1, nc);
+        // party leader crown next to the name: the anchor of a party wears it
+        // (the leader's party id is their own pid). The font is ASCII-only, so
+        // the crown is drawn from primitives — three spikes over a band — to
+        // the left of the name.
+        if p.party != 0 && p.party == p.id {
+            let tw = nm.chars().count() as i32 * 6 - 6;
+            let cx = sx - tw / 2 - 9;
+            let cy = sy - 22;
+            let gc = rgba(255, 205, 80, 255);
+            d.rect(cx, cy + 4, 7, 3, gc);
+            d.rect(cx, cy + 1, 1, 3, gc);
+            d.rect(cx + 3, cy, 1, 4, gc);
+            d.rect(cx + 6, cy + 1, 1, 3, gc);
+        }
         let frac = (p.hp / p.maxhp).clamp(0.0, 1.0);
         d.rect(sx - 9, sy - 16, 18, 3, rgba(20, 20, 26, 255));
         // AI NPCs (bots) carry a blue bar; real players stay green
@@ -1722,6 +1754,13 @@ fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         d.recto(x, y, 36, 28, 1, rgba(110, 115, 160, 255));
         d.textc(x + 18, y + 4, &ab[i as usize].name, 1, rgba(225, 225, 245, 255));
         d.textc(x + 18, y + 17, &format!("[{}]", i + 1), 1, rgba(150, 150, 180, 255));
+        // cooldown overlay: dim the cell and count the remaining seconds down
+        if let Some(p) = &me {
+            if p.ab_cd[i as usize] > 0.0 {
+                d.rect(x, y, 36, 28, rgba(8, 10, 20, 170));
+                d.textc(x + 18, y + 9, &format!("{:.0}", p.ab_cd[i as usize].ceil()), 1, rgba(255, 220, 130, 255));
+            }
+        }
     }
 
     // minimap (top-left)
@@ -1833,6 +1872,7 @@ fn panel(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         8 => panel_editor(c, inp, vw, vh, d),
         9 => panel_build(c, inp, vw, vh, d),
         10 => panel_loot(c, inp, vw, vh, d),
+        11 => panel_party(c, inp, vw, vh, d),
         4 => panel_chat(c, inp, vw, vh, d),
         _ => {}
     }
@@ -1998,7 +2038,7 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     // kind 0 pile / 1 chest rows take their bag id. One aggregated "ground" row
     // (kind 2) carries the loose drops — ground items have no per-item wire
     // message, so that row's TAKE is the sweep like TAKE ALL.
-    let mut rows: Vec<(f32, u32, u8, Vec<CItem>)> = Vec::new();
+    let mut rows: Vec<(f32, u32, u8, Vec<CItem>, f32)> = Vec::new();
     if let Some(mp) = c.my() {
         for b in &c.bags {
             if b.zone != c.zone {
@@ -2006,7 +2046,7 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             }
             let dd = (b.x - mp.x) * (b.x - mp.x) + (b.y - mp.y) * (b.y - mp.y);
             if dd <= 6.25 {
-                rows.push((dd, b.id, b.kind, b.items.clone()));
+                rows.push((dd, b.id, b.kind, b.items.clone(), 0.0));
             }
         }
         let mut gitems: Vec<CItem> = Vec::new();
@@ -2022,7 +2062,17 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             }
         }
         if !gitems.is_empty() {
-            rows.push((gd, 0, 2, gitems));
+            rows.push((gd, 0, 2, gitems, 0.0));
+        }
+        // open party loot rolls near the player: one row per window. The roll
+        // system decides who takes these — no TAKE button, just the item name and
+        // the countdown. An item everyone PASSed resolves to the ground and becomes
+        // takeable through the ground row.
+        for r in &c.open_rolls {
+            let dd = (r.x - mp.x) * (r.x - mp.x) + (r.y - mp.y) * (r.y - mp.y);
+            if dd <= 6.25 {
+                rows.push((dd, r.id, 3, vec![CItem { name: r.name.clone(), rarity: r.rarity, slot: r.slot, ..Default::default() }], r.deadline));
+            }
         }
     }
     rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2035,27 +2085,36 @@ fn panel_loot(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     let mut yy = y + 32;
     // six rows fit the 300 px panel (32 + 6 * 44); anything past that stays
     // reachable through TAKE ALL
-    for (_, id, kind, items) in rows.into_iter().take(6) {
-        let label = match kind {
-            1 => "chest",
-            2 => "ground",
-            _ => "pile",
-        };
-        d.text(x + 12, yy, &format!("{label} · {} items", items.len()), 1, rgba(225, 230, 255, 255));
-        if btn(c, inp, x + w - 60, yy - 4, 48, 18, "TAKE", d) {
-            if kind == 2 {
-                // loose drops: the sweep is the only take there is
-                c.send_loot();
-            } else {
-                c.send_loot_bag(id);
+    for (_, id, kind, items, deadline) in rows.into_iter().take(6) {
+        if kind == 3 {
+            // an open party roll: the roll system decides who takes it — item name
+            // (rarity-colored) + the countdown, no TAKE button
+            let it = &items[0];
+            d.text(x + 12, yy, &it.name, 1, *rarity_color(&it.rarity));
+            let left = (deadline - c.t).max(0.0);
+            d.text(x + w - 64, yy, &format!("{:.0}s", left.ceil()), 1, rgba(150, 155, 185, 255));
+        } else {
+            let label = match kind {
+                1 => "chest",
+                2 => "ground",
+                _ => "pile",
+            };
+            d.text(x + 12, yy, &format!("{label} · {} items", items.len()), 1, rgba(225, 230, 255, 255));
+            if btn(c, inp, x + w - 60, yy - 4, 48, 18, "TAKE", d) {
+                if kind == 2 {
+                    // loose drops: the sweep is the only take there is
+                    c.send_loot();
+                } else {
+                    c.send_loot_bag(id);
+                }
             }
-        }
-        // item chips (rarity-colored), up to 6
-        let mut ix = x + 12;
-        for it in items.iter().take(6) {
-            let nm: String = it.name.chars().take(7).collect();
-            d.textc(ix + 22, yy + 24, &nm, 1, *rarity_color(&it.rarity));
-            ix += 44;
+            // item chips (rarity-colored), up to 6
+            let mut ix = x + 12;
+            for it in items.iter().take(6) {
+                let nm: String = it.name.chars().take(7).collect();
+                d.textc(ix + 22, yy + 24, &nm, 1, *rarity_color(&it.rarity));
+                ix += 44;
+            }
         }
         yy += 44;
     }
@@ -2128,6 +2187,151 @@ fn panel_quest(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             c.send_quest_abandon(&q.key);
         }
         yy += 40;
+    }
+}
+
+// ---- party (panel 11) ---------------------------------------------------------
+/// Party panel: members (the leader gets a KICK per member), the invites and
+/// join requests of the anchor view, and invite / join-request buttons for
+/// nearby players. P toggles it (or the PARTY touch button).
+fn panel_party(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 340;
+    let h = 300;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, "party  (P to close)");
+    let mut yy = y + 30;
+    let my_row = c.party.iter().find(|r| r.target == c.me).cloned();
+    // my party id: the anchor pid when a party exists, my own pid when solo
+    let my_party = match &my_row {
+        Some(r) if r.party != 0 => r.party,
+        _ => c.me,
+    };
+    let in_party = my_row.as_ref().map(|r| r.party != 0).unwrap_or(false);
+    // the leader (the anchor: party id == anchor pid) kicks members, and only
+    // the leader answers join requests — a member row grows a KICK button
+    let lead = in_party && my_party == c.me;
+    // members: everyone sharing my party (solo: just me)
+    let members: Vec<CPlayer> = c.players.iter().filter(|p| p.party == my_party || p.id == c.me).cloned().collect();
+    d.text(x + 12, yy, &format!("members ({})", members.len()), 1, rgba(200, 215, 245, 255));
+    if in_party && btn(c, inp, x + w - 72, yy - 4, 58, 18, "LEAVE", d) {
+        c.send_party_leave();
+    }
+    yy += 15;
+    for p in members.iter().take(6) {
+        d.text(x + 12, yy, &format!("{}  {}  Lv {}", p.name, CLS_NAMES5[(p.cls % 5) as usize], p.level), 1, rgba(225, 225, 245, 255));
+        if lead && p.id != c.me && btn(c, inp, x + w - 72, yy - 4, 58, 18, "KICK", d) {
+            c.send_party_kick(p.id);
+        }
+        yy += if lead { 20 } else { 13 };
+    }
+    yy += 6;
+    // invites aimed at me: someone's anchor list holds my pid
+    let rows: Vec<CPartyRow> = c.party.clone();
+    for row in rows.iter() {
+        if row.target != c.me && row.invites.iter().any(|t| *t == c.me) {
+            let name = c.players.iter().find(|p| p.id == row.target).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
+            d.text(x + 12, yy, &format!("{name} invited you"), 1, rgba(255, 215, 120, 255));
+            if btn(c, inp, x + w - 140, yy - 4, 58, 18, "JOIN", d) {
+                c.send_party_inv_res(row.target, true);
+            }
+            if btn(c, inp, x + w - 72, yy - 4, 58, 18, "DROP", d) {
+                c.send_party_inv_res(row.target, false);
+            }
+            yy += 22;
+        }
+    }
+    // requests to me as anchor
+    if let Some(mr) = &my_row {
+        for r in mr.reqs.iter().take(4) {
+            let name = c.players.iter().find(|p| p.id == *r).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
+            d.text(x + 12, yy, &format!("{name} asks to join"), 1, rgba(255, 215, 120, 255));
+            if btn(c, inp, x + w - 140, yy - 4, 58, 18, "JOIN", d) {
+                c.send_party_res(*r, true);
+            }
+            if btn(c, inp, x + w - 72, yy - 4, 58, 18, "DROP", d) {
+                c.send_party_res(*r, false);
+            }
+            yy += 22;
+        }
+    }
+    // nearby players: invite the solo ones, ask to join the partied ones
+    // (same zone; the server range-checks distance)
+    let nearby: Vec<CPlayer> = c.players.iter().filter(|p| p.zone == c.zone && p.id != c.me && p.party != my_party).cloned().collect();
+    if !nearby.is_empty() {
+        d.text(x + 12, yy, "nearby", 1, rgba(150, 155, 185, 255));
+        yy += 14;
+        for p in nearby.iter().take(4) {
+            d.text(x + 12, yy, &p.name, 1, rgba(225, 225, 245, 255));
+            if p.party != 0 {
+                // already in a party: ask to join theirs instead of inviting
+                if btn(c, inp, x + w - 72, yy - 4, 58, 18, "JOIN", d) {
+                    c.send_party_req(p.id);
+                }
+            } else if btn(c, inp, x + w - 72, yy - 4, 58, 18, "INVITE", d) {
+                c.send_party_invite(p.id);
+            }
+            yy += 14;
+        }
+    }
+}
+
+// ---- party notices ------------------------------------------------------------------
+/// On-screen party notices outside the panel: banners at the top of the screen
+/// for an invite aimed at me and a join request aimed at me as leader, until they
+/// expire (8 s). apply_party_state queues them off the snapshot diff.
+fn party_notices(c: &mut Client, vw: i32, d: &mut DrawList) {
+    c.party_notices.retain(|n| n.t > c.t);
+    if c.party_notices.is_empty() {
+        return;
+    }
+    let mut y = 8;
+    // newest at the bottom of the stack; the three newest stay on screen
+    for n in c.party_notices.iter().rev().take(3) {
+        let tw = n.text.chars().count() as i32 * 6;
+        let bw = tw + 24;
+        d.rect((vw - bw) / 2, y, bw, 20, rgba(24, 26, 44, 240));
+        d.recto((vw - bw) / 2, y, bw, 20, 1, rgba(230, 190, 80, 200));
+        d.textc(vw / 2, y + 6, &n.text, 1, rgba(255, 235, 190, 255));
+        y += 24;
+    }
+}
+
+// ---- loot roll windows ---------------------------------------------------------
+/// Open NEED/GREED/OFFSPEC/PASS windows from party kills: one row per item,
+/// four rule buttons each. The server resolves at the deadline; LootDone
+/// removes the window.
+fn loot_roll_window(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    if c.open_rolls.is_empty() {
+        return;
+    }
+    let w = 470;
+    let rh = 20;
+    let rows = c.open_rolls.len().min(4);
+    let h = 26 + rows as i32 * rh;
+    let x = vw / 2 - w / 2;
+    let y = vh - 34 - h - 8;
+    panel_bg(d, x, y, w, h, "loot rolls");
+    let mut yy = y + 26;
+    let rolls: Vec<OpenRoll> = c.open_rolls.clone();
+    for r in rolls.iter().take(rows) {
+        let col = *rarity_color(&r.rarity);
+        d.text(x + 12, yy, &r.name, 1, col);
+        let left = (r.deadline - c.t).max(0.0);
+        d.text(x + 150, yy, &format!("{:.0}s", left.ceil()), 1, rgba(150, 155, 185, 255));
+        if btn(c, inp, x + 210, yy - 3, 58, 16, "NEED", d) {
+            c.send_loot_roll(r.id, 0);
+        }
+        if btn(c, inp, x + 272, yy - 3, 58, 16, "GREED", d) {
+            c.send_loot_roll(r.id, 1);
+        }
+        if btn(c, inp, x + 338, yy - 3, 66, 16, "OFFSPEC", d) {
+            c.send_loot_roll(r.id, 2);
+        }
+        if btn(c, inp, x + 408, yy - 3, 50, 16, "PASS", d) {
+            c.send_loot_roll(r.id, 3);
+        }
+        yy += rh;
     }
 }
 
@@ -2642,6 +2846,7 @@ mod multitouch_tests {
             hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
             dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
             mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
         });
     }
 

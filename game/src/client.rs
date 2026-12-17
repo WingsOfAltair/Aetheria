@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_LEAVE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_LOOT_BAG, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_INV_RES, M_PARTY_KICK, M_PARTY_LEAVE, M_PARTY_REQ, M_PARTY_RES, M_PARTY_STATE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_LOOT_BAG, M_LOOT_ROLL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::{Item, MOUNTS};
@@ -19,7 +19,7 @@ pub const TILE: i32 = 16;
 // ---------------------------------------------------------------------------
 // Wire-side item (client copy of lf_rpg::Item)
 // ---------------------------------------------------------------------------
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CItem {
     pub key: String,
     pub name: String,
@@ -89,6 +89,42 @@ pub struct CPlayer {
     pub running: bool, // run toggle: doubles walking speed on foot; a ridden
                        //   mount's gait switch (walk <-> gallop)
     pub anim: u8, // 0 idle, 1 moving, 2 attacking
+    /// ability cooldowns (mirrored from the server, ticked locally between
+    /// snapshots so the HUD can count down per frame)
+    pub ab_cd: [f32; 3],
+    /// party id (0 = solo; the anchor player's pid when a party exists)
+    pub party: u32,
+}
+
+/// One row of the M_PARTY_STATE snapshot: the party/invite/request state of one
+/// world player, keyed by target.
+#[derive(Clone, Default)]
+pub struct CPartyRow {
+    pub target: u32,
+    pub party: u32,
+    pub anchor: u32,
+    pub invites: Vec<u32>,
+    pub reqs: Vec<u32>,
+}
+
+/// One on-screen party notice: an invite aimed at me, or a join request aimed
+/// at me as leader — a banner outside the party panel until it expires.
+#[derive(Clone)]
+pub struct CPartyNotice {
+    pub text: String,
+    pub t: f32,
+}
+
+/// An open loot-roll window: the item being rolled on and its local deadline.
+#[derive(Clone)]
+pub struct OpenRoll {
+    pub id: u32,
+    pub name: String,
+    pub slot: u8,
+    pub rarity: u32,
+    pub deadline: f32,
+    pub x: f32, // the pile's world position (RMB loot-panel check)
+    pub y: f32,
 }
 pub struct CMonster {
     pub id: u32,
@@ -338,6 +374,12 @@ pub struct Client {
     pub ping_t: f32,
     pub ping_sent: f32,
     pub ping_ms: f32,
+    /// party snapshot rows (M_PARTY_STATE): target, party, anchor, invites, reqs
+    pub party: Vec<CPartyRow>,
+    /// on-screen party notices (invite / join-request banners), newest last
+    pub party_notices: Vec<CPartyNotice>,
+    /// open loot-roll windows (LootOpen events), pruned when resolved or expired
+    pub open_rolls: Vec<OpenRoll>,
     /// Current scene screen.
     pub scene: Scene,
 }
@@ -415,6 +457,9 @@ impl Default for Client {
             ping_t: 0.0,
             ping_sent: 0.0,
             ping_ms: 0.0,
+            party: Vec::new(),
+            party_notices: Vec::new(),
+            open_rolls: Vec::new(),
             scene: Scene::Login,
             account_name: String::new(),
             account_pass: String::new(),
@@ -513,6 +558,9 @@ impl Client {
             ping_t: 0.0,
             ping_sent: 0.0,
             ping_ms: 0.0,
+            party: Vec::new(),
+            party_notices: Vec::new(),
+            open_rolls: Vec::new(),
             scene: Scene::Login,
             account_name: String::new(),
             account_pass: String::new(),
@@ -997,6 +1045,57 @@ impl Client {
         self.send_raw(M_LOOT_BAG, &w.b);
     }
 
+    /// Party: ask a player for an invite (target pid).
+    pub fn send_party_req(&mut self, target: u32) {
+        let mut w = W::new();
+        w.u32(target);
+        self.send_raw(M_PARTY_REQ, &w.b);
+    }
+
+    /// Party: offer a player a spot (target pid) — the invite lands on the
+    /// inviter's anchor list; the invitee answers with send_party_inv_res.
+    pub fn send_party_invite(&mut self, target: u32) {
+        let mut w = W::new();
+        w.u32(target);
+        self.send_raw(M_PARTY_INVITE, &w.b);
+    }
+
+    /// Party: the leader drops a member from the party (target pid).
+    pub fn send_party_kick(&mut self, target: u32) {
+        let mut w = W::new();
+        w.u32(target);
+        self.send_raw(M_PARTY_KICK, &w.b);
+    }
+
+    /// Party: leave the current party.
+    pub fn send_party_leave(&mut self) {
+        self.send_raw(M_PARTY_LEAVE, &[]);
+    }
+
+    /// Party: the anchor answers a join request (who, ok).
+    pub fn send_party_res(&mut self, who: u32, ok: bool) {
+        let mut w = W::new();
+        w.u32(who);
+        w.u8(ok as u8);
+        self.send_raw(M_PARTY_RES, &w.b);
+    }
+
+    /// Party: the invitee answers an invite (inviter, ok).
+    pub fn send_party_inv_res(&mut self, inviter: u32, ok: bool) {
+        let mut w = W::new();
+        w.u32(inviter);
+        w.u8(ok as u8);
+        self.send_raw(M_PARTY_INV_RES, &w.b);
+    }
+
+    /// Loot roll: roll on an open window (roll id, rule 0 NEED 1 GREED 2 OFFSPEC 3 PASS).
+    pub fn send_loot_roll(&mut self, roll_id: u32, rule: u8) {
+        let mut w = W::new();
+        w.u32(roll_id);
+        w.u8(rule);
+        self.send_raw(M_LOOT_ROLL, &w.b);
+    }
+
     /// RIDE cycle (touch button + M hotkey): on foot -> each mount in turn ->
     /// dismount. The server is the authority; the client only picks the next
     /// state from its own mirror and asks for it (M_MOUNT carries the id).
@@ -1202,7 +1301,86 @@ impl Client {
                     self.scene = Scene::Selection;
                 }
             }
+            M_PARTY_STATE => self.apply_party_state(p),
             _ => {}
+        }
+    }
+
+    fn apply_party_state(&mut self, p: &[u8]) {
+        let mut r = R::new(p);
+        let n = r.u16() as usize;
+        // notices: invites aimed at me and join requests aimed at me as leader,
+        // diffed against the previous snapshot so only new ones announce (the
+        // first snapshot after a world entry announces whatever is pending)
+        let old: Vec<(u32, Vec<u32>, Vec<u32>)> = self
+            .party
+            .iter()
+            .map(|o| (o.target, o.invites.clone(), o.reqs.clone()))
+            .collect();
+        self.party.clear();
+        for _ in 0..n {
+            let target = r.u32();
+            let party = r.u32();
+            let anchor = r.u32();
+            let ninv = r.u32() as usize;
+            let mut invites = Vec::with_capacity(ninv.min(64));
+            for _ in 0..ninv {
+                invites.push(r.u32());
+            }
+            let nreq = r.u32() as usize;
+            let mut reqs = Vec::with_capacity(nreq.min(64));
+            for _ in 0..nreq {
+                reqs.push(r.u32());
+            }
+            self.party.push(CPartyRow { target, party, anchor, invites, reqs });
+        }
+        let mut notices: Vec<String> = Vec::new();
+        for row in self.party.iter() {
+            let prev = old.iter().find(|o| o.0 == row.target);
+            if row.target != self.me {
+                // invites aimed at me ride the inviter's anchor row
+                for inv in row.invites.iter() {
+                    if *inv == self.me {
+                        let seen = prev
+                            .map(|o| o.1.iter().any(|t| *t == self.me))
+                            .unwrap_or(false);
+                        if !seen {
+                            let nm = self
+                                .players
+                                .iter()
+                                .find(|p| p.id == row.target)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "?".into());
+                            notices.push(format!("{nm} invited you - press P for the party panel"));
+                        }
+                    }
+                }
+            } else {
+                // join requests aimed at me as leader ride my own row
+                for rq in row.reqs.iter() {
+                    let seen = prev.map(|o| o.2.contains(rq)).unwrap_or(false);
+                    if !seen {
+                        let nm = self
+                            .players
+                            .iter()
+                            .find(|p| p.id == *rq)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "?".into());
+                        notices.push(format!("{nm} asks to join - press P for the party panel"));
+                    }
+                }
+            }
+        }
+        for text in notices {
+            self.party_notice(text);
+        }
+    }
+
+    fn party_notice(&mut self, text: String) {
+        // newest last; the banner draw keeps the newest few on screen
+        self.party_notices.push(CPartyNotice { text, t: self.t + 8.0 });
+        if self.party_notices.len() > 6 {
+            self.party_notices.remove(0);
         }
     }
 
@@ -1427,6 +1605,10 @@ impl Client {
             let mount = r.u8();
             let running = r.u8() != 0;
             let anim = r.u8();
+            let cd0 = r.f32();
+            let cd1 = r.f32();
+            let cd2 = r.f32();
+            let party = r.u32();
             self.players.push(CPlayer {
                 id, name, cls, zone, level, x, y,
                 hp, maxhp, mp, maxmp, gold, xp, facing,
@@ -1439,6 +1621,8 @@ impl Client {
                 mount,
                 running,
                 anim,
+                ab_cd: [cd0, cd1, cd2],
+                party,
             });
         }
         // monsters
@@ -1573,6 +1757,20 @@ impl Client {
                 // panel to the killer so the pile is visible and tappable
                 if *killer == self.me && self.scene == Scene::World {
                     self.panel = 10;
+                }
+            }
+            E::LootOpen { id, name, slot, rarity, party: _, x, y } => {
+                // a party kill opened a loot-roll window: remember it; the
+                // deadline counts down locally, the server resolves or expires
+                self.open_rolls.retain(|r| r.id != *id);
+                self.open_rolls.push(OpenRoll { id: *id, name: name.clone(), slot: *slot, rarity: *rarity, deadline: self.t + 15.0, x: *x, y: *y });
+            }
+            E::LootDone { id, winner, wname, name } => {
+                self.open_rolls.retain(|r| r.id != *id);
+                if *winner == 0 {
+                    self.chat(rgba(255, 200, 90, 255), &format!("Loot roll {name}: left on the ground"));
+                } else {
+                    self.chat(rgba(255, 215, 90, 255), &format!("Loot roll {name}: {wname} wins"));
                 }
             }
             E::LevelUp { id, level } => {
@@ -1723,6 +1921,17 @@ impl Client {
     pub fn update(&mut self, dt: f32) {
         self.t += dt;
         self.fx.update(dt);
+        // ability cooldowns tick locally between snapshots: the server is the
+        // authority but only re-sends ab_cd on ENT_UPD, and the HUD needs a
+        // per-frame countdown
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == self.me) {
+            for cd in p.ab_cd.iter_mut() {
+                *cd = (*cd - dt).max(0.0);
+            }
+        }
+        // loot-roll windows: drop ones whose local deadline passed (the server
+        // resolves or expires them; LootDone removes them normally)
+        self.open_rolls.retain(|r| r.deadline > self.t);
         // camera follows self
         if let Some(p) = self.players.iter().find(|p| p.id == self.me) {
             let tx = p.x * TILE as f32;
@@ -1781,11 +1990,16 @@ impl Client {
                             best = Some((d, n.id));
                         }
                     }
+                    // ground drops nearby: RMB opens the loot panel for them
+                    // too — the walk-over pickup still works, but the panel is
+                    // how you SEE the pile (the same LIST the mobile LOOT button
+                    // opens) and TAKE it with one tap. This is also how a party
+                    // roll everyone PASSed shows up: it resolves to the ground.
                     for g in &self.ground {
                         if g.zone == mp.zone {
                             let d = ((g.x - mp.x).powi(2) + (g.y - mp.y).powi(2)).sqrt();
-                            if d < 2.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                                best = Some((d, 0)); // ground pickup = auto
+                            if d < 2.5 {
+                                self.panel = 10;
                                 break;
                             }
                         }
@@ -1798,6 +2012,16 @@ impl Client {
                                 self.panel = 10;
                                 break;
                             }
+                        }
+                    }
+                    // party loot rolls nearby: RMB opens the loot panel for them
+                    // too — the roll system decides who takes them, the panel shows
+                    // them (plus any item everyone PASSed, which resolves to ground)
+                    for r in &self.open_rolls {
+                        let d = ((r.x - mp.x).powi(2) + (r.y - mp.y).powi(2)).sqrt();
+                        if d < 2.5 {
+                            self.panel = 10;
+                            break;
                         }
                     }
                     if let Some((_, id)) = best {
@@ -1991,6 +2215,7 @@ mod tests {
             hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
             dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
             mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
         });
     }
 
@@ -2047,6 +2272,123 @@ mod tests {
     }
 
     #[test]
+    fn party_senders_carry_their_payloads() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.send_party_req(7);
+        c.send_party_res(8, true);
+        c.send_party_inv_res(9, false);
+        c.send_party_kick(11);
+        c.send_loot_roll(10, 2);
+        let f = frames(&c);
+        assert_eq!(f.len(), 5);
+        assert_eq!(f[0].0, M_PARTY_REQ);
+        assert_eq!(&f[0].1[..], &7u32.to_le_bytes()[..]);
+        let mut want = Vec::new();
+        want.extend(8u32.to_le_bytes());
+        want.push(1);
+        assert_eq!(f[1].0, M_PARTY_RES);
+        assert_eq!(&f[1].1[..], &want[..]);
+        let mut want = Vec::new();
+        want.extend(9u32.to_le_bytes());
+        want.push(0);
+        assert_eq!(f[2].0, M_PARTY_INV_RES);
+        assert_eq!(&f[2].1[..], &want[..]);
+        let mut want = Vec::new();
+        want.extend(11u32.to_le_bytes());
+        assert_eq!(f[3].0, M_PARTY_KICK);
+        assert_eq!(&f[3].1[..], &want[..]);
+        let mut want = Vec::new();
+        want.extend(10u32.to_le_bytes());
+        want.push(2);
+        assert_eq!(f[4].0, M_LOOT_ROLL);
+        assert_eq!(&f[4].1[..], &want[..]);
+    }
+
+    #[test]
+    fn party_notices_announce_new_invites_and_requests() {
+        let mut c = Client::default();
+        c.me = 1;
+        // one snapshot: my row carries a request (2), player 2's row invites me
+        let mut w = W::new();
+        w.u16(2);
+        w.u32(1); // target: me
+        w.u32(0); // party: solo
+        w.u32(1); // anchor
+        w.u32(0); // invites: none
+        w.u32(1); // reqs: [2]
+        w.u32(2);
+        w.u32(2); // target: player 2
+        w.u32(2); // party
+        w.u32(2); // anchor
+        w.u32(1); // invites: [me]
+        w.u32(1);
+        w.u32(0); // reqs: none
+        c.apply(M_PARTY_STATE, &w.b);
+        assert_eq!(c.party_notices.len(), 2, "the request and the invite each announce");
+        // the same snapshot again: nothing new
+        c.apply(M_PARTY_STATE, &w.b);
+        assert_eq!(c.party_notices.len(), 2, "a repeated snapshot re-announces nothing");
+        // a third player asks to join too
+        let mut w = W::new();
+        w.u16(2);
+        w.u32(1); // target: me
+        w.u32(0); // party: solo
+        w.u32(1); // anchor
+        w.u32(0); // invites: none
+        w.u32(2); // reqs: [2, 3]
+        w.u32(2);
+        w.u32(3);
+        w.u32(2); // target: player 2
+        w.u32(2); // party
+        w.u32(2); // anchor
+        w.u32(1); // invites: [me]
+        w.u32(1);
+        w.u32(0); // reqs: none
+        c.apply(M_PARTY_STATE, &w.b);
+        assert_eq!(c.party_notices.len(), 3, "the new request announces");
+    }
+
+    #[test]
+    fn party_state_frame_replaces_the_party_table() {
+        let mut c = Client::default();
+        let mut w = W::new();
+        w.u16(2);
+        w.u32(1); // target
+        w.u32(1); // party
+        w.u32(1); // anchor
+        w.u32(1); // invites: [2]
+        w.u32(2);
+        w.u32(0); // reqs: none
+        w.u32(2); // target
+        w.u32(1); // party
+        w.u32(1); // anchor
+        w.u32(0); // invites
+        w.u32(1); // reqs: [1]
+        w.u32(1);
+        c.apply(M_PARTY_STATE, &w.b);
+        assert_eq!(c.party.len(), 2);
+        assert_eq!(c.party[0].target, 1);
+        assert_eq!(c.party[0].invites, vec![2]);
+        assert!(c.party[0].reqs.is_empty());
+        assert_eq!(c.party[1].reqs, vec![1]);
+    }
+
+    #[test]
+    fn ab_cd_ticks_down_and_loot_rolls_expire() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.players[0].ab_cd = [3.0, 2.0, 1.0];
+        c.open_rolls.push(OpenRoll { id: 1, name: "x".into(), slot: 0, rarity: 0, deadline: c.t + 1.0, x: 0.0, y: 0.0 });
+        c.update(0.5);
+        assert!((c.players[0].ab_cd[0] - 2.5).abs() < 1e-4);
+        assert_eq!(c.open_rolls.len(), 1);
+        c.update(3.0);
+        assert!(c.players[0].ab_cd[0] <= 1e-6, "clamped at 0, not negative");
+        assert!(c.open_rolls.is_empty(), "the deadline passed -> pruned");
+    }
+
+    #[test]
     fn toggles_without_a_character_send_nothing() {
         let mut c = Client::default();
         c.me = 0;
@@ -2097,6 +2439,61 @@ mod tests {
         c.rmb_edge = true;
         c.update(1.0 / 60.0);
         assert_eq!(c.panel, 10, "RMB next to the pile must open the loot panel");
+    }
+
+    /// RMB next to an open party loot roll opens the loot panel too — a party
+    /// kill turns the pile into roll windows instead of a bag, so the pile is
+    /// reachable from the rolls alone. The roll system still decides who takes
+    /// the item; the panel shows it (no TAKE) until everyone PASSes it to ground.
+    #[test]
+    fn rmb_near_a_party_roll_opens_the_loot_panel() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.scene = Scene::World;
+        c.panel = 0;
+        c.open_rolls.push(OpenRoll { id: 1, name: "sword".into(), slot: 0, rarity: 0, deadline: c.t + 15.0, x: 1.0, y: 0.0 });
+        c.rmb_edge = true;
+        c.update(1.0 / 60.0);
+        assert_eq!(c.panel, 10, "RMB next to the party roll must open the loot panel");
+    }
+
+    /// RMB next to a ground drop opens the loot panel too: a party roll that
+    /// everyone PASSed resolves to the ground, so right-clicking the pile must
+    /// surface the list — the same LIST the mobile LOOT button opens.
+    #[test]
+    fn rmb_near_a_ground_drop_opens_the_loot_panel() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.scene = Scene::World;
+        c.panel = 0;
+        c.ground.push(CGround {
+            zone: 0,
+            x: 1.0,
+            y: 0.0,
+            item: CItem { key: "wood".into(), name: "Wood".into(), ..Default::default() },
+        });
+        c.rmb_edge = true;
+        c.update(1.0 / 60.0);
+        assert_eq!(c.panel, 10, "RMB next to the ground drop must open the loot panel");
+    }
+
+    /// the panel only opens within its own sweep radius: a drop 5 tiles away
+    /// must leave RMB alone (the walk-over pickup still covers it).
+    #[test]
+    fn rmb_far_from_a_ground_drop_keeps_the_panel_closed() {
+        let mut c = Client::default();
+        rider(&mut c);
+        c.scene = Scene::World;
+        c.panel = 0;
+        c.ground.push(CGround {
+            zone: 0,
+            x: 5.0,
+            y: 0.0,
+            item: CItem { key: "wood".into(), name: "Wood".into(), ..Default::default() },
+        });
+        c.rmb_edge = true;
+        c.update(1.0 / 60.0);
+        assert_eq!(c.panel, 0, "a far drop must not open the loot panel");
     }
 
     /// a dirty M_ENT_UPD bag section repopulates the client's bag list — a

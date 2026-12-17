@@ -28,8 +28,8 @@ let lastTs = 0;
 // ---- key mapping (mirrors the desktop vk_map) ----
 const KEY_MAP = {
   KeyW: 119, KeyA: 97, KeyS: 115, KeyD: 100,
-  KeyF: 102, KeyG: 103, KeyH: 104, KeyI: 105,
-  KeyQ: 113, KeyR: 114, KeyT: 116, KeyY: 121, KeyM: 109,
+  KeyB: 98, KeyC: 99, KeyF: 102, KeyG: 103, KeyH: 104, KeyI: 105, KeyL: 108,
+  KeyQ: 113, KeyR: 114, KeyT: 116, KeyY: 121, KeyM: 109, KeyP: 112,
   ShiftLeft: 16, ShiftRight: 16,
   Digit1: 49, Digit2: 50, Digit3: 51,
   ArrowUp: 200, ArrowDown: 201, ArrowLeft: 202, ArrowRight: 203,

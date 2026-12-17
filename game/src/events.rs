@@ -8,6 +8,11 @@ pub enum SimEvent {
     Kill { mon: u32, key: String, killer: u32, gold: u32, xp: u32 },
     Loot { x: f32, y: f32, name: String, rarity: u32, count: u32 },
     BagDrop { id: u32, killer: u32, x: f32, y: f32 }, // a loot bag (kill pile / chest) exists
+    /// A party loot-roll window opened: the kill pile went to NEED/GREED/OFFSPEC/PASS rolls.
+    /// x/y = the pile's world position, so RMB can open the loot panel near it.
+    LootOpen { id: u32, party: u32, name: String, slot: u8, rarity: u32, x: f32, y: f32 },
+    /// A roll window resolved: the winner takes the item (nobody rolling leaves a pile).
+    LootDone { id: u32, winner: u32, wname: String, name: String },
     LevelUp { id: u32, level: u32 },
     Chat { from: u32, text: String },
     System { text: String },
@@ -78,6 +83,8 @@ pub const EV_NODERESP: u16 = 33;
 pub const EV_BUFF: u16 = 34;
 pub const EV_WARN: u16 = 35;
 pub const EV_BAGDROP: u16 = 36;
+pub const EV_LOOTOPEN: u16 = 37;
+pub const EV_LOOTDONE: u16 = 38;
 
 impl SimEvent {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -119,6 +126,22 @@ impl SimEvent {
                 b = *killer;
                 x = *bx;
                 y = *by;
+            }
+            SimEvent::LootOpen { id, party, name, slot, rarity, x: lx, y: ly } => {
+                code = EV_LOOTOPEN;
+                a = *id;
+                b = lx.to_bits(); // the pile x rides b's bits
+                c = *rarity | ((*slot as u32) << 8); // rarity + slot packed
+                x = f32::from_bits(*party); // the party id rides x's bits
+                y = *ly;
+                s1 = name.clone();
+            }
+            SimEvent::LootDone { id, winner, wname, name } => {
+                code = EV_LOOTDONE;
+                a = *id;
+                b = *winner;
+                s1 = wname.clone();
+                s2 = name.clone();
             }
             SimEvent::LevelUp { id, level } => { code = EV_LEVELUP; a = *id; b = *level; }
             SimEvent::Chat { from, text } => { code = EV_CHAT; a = *from; s1 = text.clone(); }
@@ -240,7 +263,8 @@ impl SimEvent {
     }
 
     pub fn decode(b: &[u8]) -> Option<SimEvent> {
-        if b.len() < 4 + 12 + 8 + 64 {
+        // code(2) + a/b/c/x/y (20) + two 32-byte string slots (64) = 86 bytes
+        if b.len() < 86 {
             return None;
         }
         let code = u16::from_le_bytes([b[0], b[1]]);
@@ -251,12 +275,13 @@ impl SimEvent {
         let y = f32::from_le_bytes([b[18], b[19], b[20], b[21]]);
         let s1 = read_str(&b[22..54]);
         let s2 = read_str(&b[54..86]);
-        let _ = s2;
         Some(match code {
             EV_DAMAGE => SimEvent::Damage { src: a, dst: bb, amount: c & 0x7FFFFFFF, crit: c >> 31 != 0, kind: x as u8 },
             EV_KILL => SimEvent::Kill { mon: a, key: s1, killer: bb, gold: c, xp: x as u32 },
             EV_LOOT => SimEvent::Loot { x, y, name: s1, rarity: a, count: bb },
             EV_BAGDROP => SimEvent::BagDrop { id: a, killer: bb, x, y },
+            EV_LOOTOPEN => SimEvent::LootOpen { id: a, party: x.to_bits(), name: s1, slot: (c >> 8) as u8, rarity: c & 0xFF, x: f32::from_bits(bb), y },
+            EV_LOOTDONE => SimEvent::LootDone { id: a, winner: bb, wname: s1, name: s2 },
             EV_LEVELUP => SimEvent::LevelUp { id: a, level: bb },
             EV_CHAT => SimEvent::Chat { from: a, text: s1 },
             EV_SYSTEM => SimEvent::System { text: s1 },
@@ -297,4 +322,44 @@ impl SimEvent {
 fn read_str(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_wire_round_trip() {
+        // payload = code(2) + a/b/c/x/y (20) + two 32-byte string slots (64) = 86
+        let mut out = Vec::new();
+        SimEvent::System { text: "hello".into() }.encode(&mut out);
+        assert_eq!(out.len(), 86);
+        match SimEvent::decode(&out) {
+            Some(SimEvent::System { text }) => assert_eq!(text, "hello"),
+            other => panic!("decode rejected an 86-byte payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loot_open_done_round_trip() {
+        let mut out = Vec::new();
+        SimEvent::LootOpen { id: 7, party: 42, name: "sword".into(), slot: 2, rarity: 3, x: 1.5, y: 2.5 }
+            .encode(&mut out);
+        match SimEvent::decode(&out) {
+            Some(SimEvent::LootOpen { id, party, name, slot, rarity, x, y }) => {
+                assert_eq!((id, party, name.as_str(), slot, rarity), (7, 42, "sword", 2, 3));
+                assert_eq!((x, y), (1.5, 2.5));
+            }
+            other => panic!("LootOpen decode: {other:?}"),
+        }
+        let mut out = Vec::new();
+        SimEvent::LootDone { id: 7, winner: 9, wname: "qqw".into(), name: "sword".into() }
+            .encode(&mut out);
+        match SimEvent::decode(&out) {
+            Some(SimEvent::LootDone { id, winner, wname, name }) => {
+                assert_eq!((id, winner, wname.as_str(), name.as_str()), (7, 9, "qqw", "sword"));
+            }
+            other => panic!("LootDone decode: {other:?}"),
+        }
+    }
 }
