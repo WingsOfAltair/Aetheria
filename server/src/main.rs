@@ -2498,25 +2498,6 @@ mod tests {
         );
         // encode → client decode: the target must ride the wire intact
         let f = h.world.encode_ent_upd();
-        // TEMP DEBUG: dump the monster-record region of the payload
-        {
-            let sim_t = h.world.sim.monster(mid).unwrap().target;
-            println!("DEBUG monsters.len={} monsters[0].target={}", h.world.sim.monsters.len(), h.world.sim.monsters[0].target);
-            // locate the record by scanning for the key bytes
-            let keyb = h.world.sim.monsters[0].key.as_bytes();
-            let mut pos = None;
-            for i in 0..f.len() {
-                if f.len() - i >= 51 && f[i..i + 4] == mid.to_le_bytes() && &f[i + 4..i + 9] == keyb {
-                    pos = Some(i);
-                    break;
-                }
-            }
-            match pos {
-                Some(p) => println!("DEBUG rec@{} target_bytes={:02x?} pid_bytes={:02x?}", p, &f[p + 47..p + 51], &pid.to_le_bytes()),
-                None => println!("DEBUG rec not found"),
-            }
-            let _ = sim_t;
-        }
         let mut c = lf_game::client::Client::default();
         c.apply(M_ENT_UPD, &f[4..]);
         println!(
@@ -2528,6 +2509,8 @@ mod tests {
             "decoded player: target={} id={} name={}",
             c.players[0].target, c.players[0].id, c.players[0].name
         );
-        assert_eq!(c.monsters[0].target, pid, "the aggro target must survive the wire");
+        // the world carries ambient spawns too — the aggroed one is found by id
+        let cm = c.monsters.iter().find(|m| m.id == mid).expect("the aggroed monster must be on the wire");
+        assert_eq!(cm.target, pid, "the aggro target must survive the wire");
     }
 }
