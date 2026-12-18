@@ -407,6 +407,22 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         // sweep for keyboard players)
         c.send_loot();
     }
+    // ability bar cells (bottom-centre): the click/tap path for the 1/2/3
+    // hotkeys — a contact tap (touch screen) or a mouse click edge fires the
+    // ability. Lives here, not in touch_widgets, so it works on BOTH targets
+    // with or without touch_on: desktop mouse users get clickable cells, and
+    // the touch path keeps firing through the same tap_hit. Gated like the
+    // hotkeys (no panel; the options menu's early-return above freezes it
+    // too); the server owns the cd/mp/dead checks, so a tap during cooldown is
+    // a harmless no-op just like 1/2/3.
+    if c.panel == 0 && !c.options_menu {
+        for i in 0..3u8 {
+            let (x, y, w, h) = ability_cell(_vw, _vh, i);
+            if tap_hit(inp, x, y, w, h) {
+                c.send_ability(i);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +507,15 @@ fn tap_hit(inp: &Inp, x: i32, y: i32, w: i32, h: i32) -> bool {
 fn tap_hit_c(inp: &Inp, cx: i32, cy: i32, r: i32) -> bool {
     inp.touches.iter().any(|t| t.down && in_circ(t.x, t.y, cx, cy, r))
         || (inp.lmb_edge && in_circ(inp.mouse_x, inp.mouse_y, cx, cy, r))
+}
+
+/// Geometry of one ability-bar cell (bottom-centre, World scene): the three
+/// cells carry the class abilities and are the click/tap path for the 1/2/3
+/// hotkeys. Shared by hud() (draw + hot state) and handle_input() (tap
+/// handling) so both hit the exact same rect.
+fn ability_cell(vw: i32, vh: i32, i: u8) -> (i32, i32, i32, i32) {
+    let ax = vw / 2 - 3 * 40 / 2;
+    (ax + i as i32 * 40, vh - 34, 36, 28)
 }
 
 /// Classify the current contacts: virtual-stick vector + USE tap. Runs before
@@ -1708,7 +1733,7 @@ fn draw_fx(c: &Client, vw: i32, vh: i32, d: &mut DrawList, px: impl Fn(f32) -> i
 // ---------------------------------------------------------------------------
 // HUD
 // ---------------------------------------------------------------------------
-fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+fn hud(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
     let me = c.my().cloned();
     // bottom-left bars
     let bx = 10;
@@ -1744,20 +1769,26 @@ fn hud(c: &Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             if p.mount != 0 || p.running { rgba(200, 215, 245, 255) } else { rgba(130, 135, 165, 255) });
     }
 
-    // ability bar
+    // ability bar — the cells are buttons for the class abilities (handle_input
+    // fires them on a contact tap or a mouse click; the server owns the cooldown
+    // and mp checks). A finger resting on, or the mouse hovering over, a cell
+    // lights it up like every other button.
     let ab = abilities(c.cls);
-    let ax = vw / 2 - 3 * 40 / 2;
     for i in 0..3 {
-        let x = ax + i * 40;
-        let y = vh - 34;
-        d.rect(x, y, 36, 28, rgba(20, 22, 36, 200));
-        d.recto(x, y, 36, 28, 1, rgba(110, 115, 160, 255));
+        let (x, y, w, h) = ability_cell(vw, vh, i as u8);
+        let hot = inp.touches.iter().any(|t| in_rect(t.x, t.y, x, y, w, h))
+            || in_rect(inp.mouse_x, inp.mouse_y, x, y, w, h);
+        d.rect(x, y, w, h, rgba(20, 22, 36, if hot { 235 } else { 200 }));
+        d.recto(
+            x, y, w, h, 1,
+            if hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
         d.textc(x + 18, y + 4, &ab[i as usize].name, 1, rgba(225, 225, 245, 255));
         d.textc(x + 18, y + 17, &format!("[{}]", i + 1), 1, rgba(150, 150, 180, 255));
         // cooldown overlay: dim the cell and count the remaining seconds down
         if let Some(p) = &me {
             if p.ab_cd[i as usize] > 0.0 {
-                d.rect(x, y, 36, 28, rgba(8, 10, 20, 170));
+                d.rect(x, y, w, h, rgba(8, 10, 20, 170));
                 d.textc(x + 18, y + 9, &format!("{:.0}", p.ab_cd[i as usize].ceil()), 1, rgba(255, 220, 130, 255));
             }
         }
@@ -2814,7 +2845,7 @@ mod multitouch_tests {
     use super::*;
     use crate::client::Client;
     use crate::client::CBag;
-    use lf_net::{M_ATTACK, M_MOUNT, M_LOOT, M_LOOT_BAG, M_RUN};
+    use lf_net::{M_ABILITY, M_ATTACK, M_MOUNT, M_LOOT, M_LOOT_BAG, M_RUN};
 
     /// One frame with the given contacts. lmb stays true and the mouse edge
     /// is off — that is the stick-held state on both targets (the web latches
@@ -3058,6 +3089,120 @@ mod multitouch_tests {
         );
         let f = sent(&c);
         assert!(f.iter().any(|(id, _)| *id == M_LOOT), "{f:?}");
+    }
+
+    /// Center of an ability-bar cell (the i-th of three, bottom-centre).
+    fn cell_center(i: u8) -> (i32, i32) {
+        let (x, y, w, h) = ability_cell(960, 600, i);
+        (x + w / 2, y + h / 2)
+    }
+
+    /// A finger taps an ability-bar cell: the cell sends its ability — the
+    /// touch path for the 1/2/3 hotkeys (the server owns the cd/mp checks).
+    #[test]
+    fn ability_bar_cell_tap_sends_the_ability() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        let (x, y) = cell_center(2);
+        frame(&mut c, vec![Touch { id: 1, x, y, down: true }], false, (STICK_CX, STICK_CY));
+        let f = sent(&c);
+        let want: Vec<u8> = vec![2];
+        assert!(
+            f.iter().any(|(id, p)| *id == M_ABILITY && *p == want),
+            "cell 3 tap must send M_ABILITY(2), got {f:?}"
+        );
+    }
+
+    /// A stick finger keeps holding while a second finger taps an ability cell:
+    /// the per-contact path fires (the stick hold never latches the edge).
+    #[test]
+    fn ability_bar_stick_hold_plus_tap_fires() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        let (x, y) = cell_center(0);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x: STICK_CX, y: STICK_CY, down: true },
+                Touch { id: 2, x, y, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let f = sent(&c);
+        let want: Vec<u8> = vec![0];
+        assert!(
+            f.iter().any(|(id, p)| *id == M_ABILITY && *p == want),
+            "cell 1 tap must send M_ABILITY(0), got {f:?}"
+        );
+    }
+
+    /// Two fingers landing on the SAME cell fire it once (the tap is a bool).
+    #[test]
+    fn ability_bar_two_fingers_same_cell_fire_once() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        let (x, y) = cell_center(1);
+        frame(
+            &mut c,
+            vec![
+                Touch { id: 1, x, y, down: true },
+                Touch { id: 2, x: x + 5, y, down: true },
+            ],
+            false,
+            (STICK_CX, STICK_CY),
+        );
+        let f = sent(&c);
+        assert_eq!(f.iter().filter(|(id, _)| *id == M_ABILITY).count(), 1, "{f:?}");
+    }
+
+    /// An open panel blocks the cells — the touch mirror of the hotkey's
+    /// `c.panel == 0` gate (a chat/loot panel must not cast behind it).
+    #[test]
+    fn ability_bar_gated_while_a_panel_is_open() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        c.panel = 1;
+        let (x, y) = cell_center(0);
+        frame(&mut c, vec![Touch { id: 1, x, y, down: true }], false, (STICK_CX, STICK_CY));
+        let f = sent(&c);
+        assert!(!f.iter().any(|(id, _)| *id == M_ABILITY), "a panel must block the cells: {f:?}");
+    }
+
+    /// The options menu is modal over the world: while it is open the cells
+    /// stay blocked (the touch mirror of the frozen hotkeys).
+    #[test]
+    fn ability_bar_gated_while_the_options_menu_is_open() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        c.options_menu = true;
+        let (x, y) = cell_center(1);
+        frame(&mut c, vec![Touch { id: 1, x, y, down: true }], false, (STICK_CX, STICK_CY));
+        let f = sent(&c);
+        assert!(!f.iter().any(|(id, _)| *id == M_ABILITY), "the options menu must block the cells: {f:?}");
+    }
+
+    /// Mouse/pen players get the cells too: a click edge over a cell fires it
+    /// (tap_hit's mouse clause) — the desktop client's mouse path, no touch
+    /// contact needed.
+    #[test]
+    fn ability_bar_mouse_click_fires() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c);
+        let (x, y) = cell_center(2);
+        frame(&mut c, vec![], true, (x, y));
+        let f = sent(&c);
+        let want: Vec<u8> = vec![2];
+        assert!(
+            f.iter().any(|(id, p)| *id == M_ABILITY && *p == want),
+            "a mouse click on cell 3 must send M_ABILITY(2), got {f:?}"
+        );
     }
 }
 
