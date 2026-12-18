@@ -110,7 +110,7 @@ impl Default for EditorState {
             show_grid: true,
             status: String::new(),
             status_t: 0.0,
-            status_c: 0xffffff,
+            status_c: 0xFFFFFFFF,
             pending: Vec::new(),
             was_left: false,
             was_right: false,
@@ -123,7 +123,7 @@ impl EditorState {
     pub fn open_at(&mut self, zone: u32) {
         self.open = true;
         self.zone = (zone as i32).clamp(0, ZONE_COUNT as i32 - 1) as u32;
-        self.status_set("Level editor opened", 0x8fd0ff);
+        self.status_set("Level editor opened", 0xFF8FD0FF);
     }
     pub fn close(&mut self) {
         self.open = false;
@@ -225,7 +225,7 @@ impl EditorState {
         if z > 16 { z = 16; }
         if z != self.zoom {
             self.zoom = z;
-            self.status_set(&format!("zoom {}", z), 0xaaaaaa);
+            self.status_set(&format!("zoom {}", z), 0xFFAAAAAA);
         }
     }
     /// returns true if the key was consumed (host should not route it to the game)
@@ -237,24 +237,24 @@ impl EditorState {
         for (i, k) in TOOL_KEYS.iter().enumerate() {
             if c == *k {
                 self.tool = TOOLS[i];
-                self.status_set(&format!("tool: {}", TOOL_NAMES[i]), 0x8fd0ff);
+                self.status_set(&format!("tool: {}", TOOL_NAMES[i]), 0xFF8FD0FF);
                 return true;
             }
         }
         match c {
             'b' => {
                 self.brush.biome = (self.brush.biome + 1) % BIOME_NAMES.len() as u8;
-                self.status_set(&format!("brush biome: {}", BIOME_NAMES[self.brush.biome as usize]), 0x8fd0ff);
+                self.status_set(&format!("brush biome: {}", BIOME_NAMES[self.brush.biome as usize]), 0xFF8FD0FF);
                 true
             }
             'v' => {
                 self.brush.deco = (self.brush.deco + 1) % DECO_NAMES.len() as u8;
-                self.status_set(&format!("brush deco: {}", DECO_NAMES[self.brush.deco as usize]), 0x8fd0ff);
+                self.status_set(&format!("brush deco: {}", DECO_NAMES[self.brush.deco as usize]), 0xFF8FD0FF);
                 true
             }
             'n' => {
                 self.brush.node_ty = (self.brush.node_ty + 1) % NODE_NAMES.len() as u8;
-                self.status_set(&format!("brush node: {}", NODE_NAMES[self.brush.node_ty as usize]), 0x8fd0ff);
+                self.status_set(&format!("brush node: {}", NODE_NAMES[self.brush.node_ty as usize]), 0xFF8FD0FF);
                 true
             }
             't' => {
@@ -272,20 +272,20 @@ impl EditorState {
                 } else {
                     &self.zone_label(self.brush.portal_target)
                 };
-                self.status_set(&format!("portal target: {}", name), 0x8fd0ff);
+                self.status_set(&format!("portal target: {}", name), 0xFF8FD0FF);
                 true
             }
             '+' | '=' => {
                 if self.radius < 3 {
                     self.radius += 1;
-                    self.status_set(&format!("brush radius {}", self.radius), 0xaaaaaa);
+                    self.status_set(&format!("brush radius {}", self.radius), 0xFFAAAAAA);
                 }
                 true
             }
             '-' => {
                 if self.radius > 0 {
                     self.radius -= 1;
-                    self.status_set(&format!("brush radius {}", self.radius), 0xaaaaaa);
+                    self.status_set(&format!("brush radius {}", self.radius), 0xFFAAAAAA);
                 }
                 true
             }
@@ -294,13 +294,13 @@ impl EditorState {
             'q' => {
                 self.zone = if self.zone > 0 { self.zone - 1 } else { ZONE_COUNT - 1 };
                 self.center_zone();
-                self.status_set(&self.zone_label(self.zone), 0xffd27d);
+                self.status_set(&self.zone_label(self.zone), 0xFFFFD27D);
                 true
             }
             'e' => {
                 self.zone = (self.zone + 1) % ZONE_COUNT;
                 self.center_zone();
-                self.status_set(&self.zone_label(self.zone), 0xffd27d);
+                self.status_set(&self.zone_label(self.zone), 0xFFFFD27D);
                 true
             }
             '0'..='9' => {
@@ -308,7 +308,7 @@ impl EditorState {
                 if z < ZONE_COUNT {
                     self.zone = z;
                     self.center_zone();
-                    self.status_set(&self.zone_label(self.zone), 0xffd27d);
+                    self.status_set(&self.zone_label(self.zone), 0xFFFFD27D);
                 }
                 true
             }
@@ -317,23 +317,23 @@ impl EditorState {
                 if z < ZONE_COUNT {
                     self.zone = z;
                     self.center_zone();
-                    self.status_set(&self.zone_label(self.zone), 0xffd27d);
+                    self.status_set(&self.zone_label(self.zone), 0xFFFFD27D);
                 }
                 true
             }
             'g' => {
                 self.show_grid = !self.show_grid;
-                self.status_set(&format!("grid {}", if self.show_grid { "on" } else { "off" }), 0xaaaaaa);
+                self.status_set(&format!("grid {}", if self.show_grid { "on" } else { "off" }), 0xFFAAAAAA);
                 true
             }
             's' => {
                 self.pending.push(Action::SaveLevel(self.zone));
-                self.status_set(&format!("saving {} …", self.zone_label(self.zone)), 0x7dff7d);
+                self.status_set(&format!("saving {} …", self.zone_label(self.zone)), 0xFF7DFF7D);
                 true
             }
             'x' => {
                 self.pending.push(Action::ResetLevel(self.zone));
-                self.status_set(&format!("RESET requested: {}", self.zone_label(self.zone)), 0xff6d6d);
+                self.status_set(&format!("RESET requested: {}", self.zone_label(self.zone)), 0xFFFF6D6D);
                 true
             }
             _ => false,
@@ -404,14 +404,14 @@ impl EditorState {
                 let uses = if self.brush.node_ty == 5 { 3 } else if self.brush.node_ty == 2 { 4 } else { 5 };
                 map.nodes.push(lf_world::Node { id, ty: self.brush.node_ty, x, y, uses });
                 self.pending.push(Action::EditNode(self.zone, x, y, self.brush.node_ty));
-                self.status_set(&format!("node {} @ ({}, {})", NODE_NAMES[self.brush.node_ty as usize], x, y), 0x7dff7d);
+                self.status_set(&format!("node {} @ ({}, {})", NODE_NAMES[self.brush.node_ty as usize], x, y), 0xFF7DFF7D);
             }
             Tool::NodeRemove => {
                 let had = map.nodes.iter().any(|n| n.x == x && n.y == y);
                 map.nodes.retain(|n| !(n.x == x && n.y == y));
                 if had {
                     self.pending.push(Action::EditNode(self.zone, x, y, 255));
-                    self.status_set(&format!("node removed @ ({}, {})", x, y), 0x7dff7d);
+                    self.status_set(&format!("node removed @ ({}, {})", x, y), 0xFF7DFF7D);
                 }
             }
             Tool::Portal => {
@@ -420,23 +420,23 @@ impl EditorState {
                     map.portals.push(lf_world::Portal { x, y, target: self.brush.portal_target });
                     let name = self.zone_label(self.brush.portal_target);
                     self.pending.push(Action::EditPortal(self.zone, x, y, self.brush.portal_target));
-                    self.status_set(&format!("portal @ ({}, {}) → {}", x, y, name), 0xc99aff);
+                    self.status_set(&format!("portal @ ({}, {}) → {}", x, y, name), 0xFFC99AFF);
                 } else {
                     self.pending.push(Action::EditPortal(self.zone, x, y, u32::MAX));
-                    self.status_set(&format!("portal removed @ ({}, {})", x, y), 0x7dff7d);
+                    self.status_set(&format!("portal removed @ ({}, {})", x, y), 0xFF7DFF7D);
                 }
             }
             Tool::Camp => {
                 if self.zone != 0 {
-                    self.status_set("save camp only exists on the Overworld (zone 0)", 0xff6d6d);
+                    self.status_set("save camp only exists on the Overworld (zone 0)", 0xFFFF6D6D);
                     return;
                 }
                 if let Some(t) = map.town.as_mut() {
                     t.save_camp = (x, y);
                     self.pending.push(Action::EditCamp(0, x, y));
-                    self.status_set(&format!("save camp → ({}, {})", x, y), 0x7dff7d);
+                    self.status_set(&format!("save camp → ({}, {})", x, y), 0xFF7DFF7D);
                 } else {
-                    self.status_set("no town layout in this zone", 0xff6d6d);
+                    self.status_set("no town layout in this zone", 0xFFFF6D6D);
                 }
             }
             _ => {}
@@ -508,7 +508,7 @@ impl EditorState {
             }
             d.circle(sx, sy, z * 0.38, node_color(n.ty));
             if self.zoom >= 7 {
-                d.text(sx + 1, sy, &node_ch(n.ty), 1, 0xffffff);
+                d.text(sx + 1, sy, &node_ch(n.ty), 1, 0xFFFFFFFF);
             }
         }
         // portals
@@ -518,9 +518,9 @@ impl EditorState {
             if sx < 0 || sy < 0 || sx >= vw2 || sy >= vh {
                 continue;
             }
-            d.ring(sx, sy, z * 0.5, 2, 0xb060ff);
+            d.ring(sx, sy, z * 0.5, 2, 0xFFB060FF);
             if self.zoom >= 7 {
-                d.text(sx + 1, sy, "P", 1, 0xd0a0ff);
+                d.text(sx + 1, sy, "P", 1, 0xFFD0A0FF);
             }
         }
         // town landmarks (overworld)
@@ -532,13 +532,13 @@ impl EditorState {
                     let sy = (my + ((ty as f32 + 0.5) - self.pan_y) * z) as i32 + sy_base;
                     if sx >= 0 && sy >= 0 && sx < vw2 && sy < vh {
                         d.circle(sx, sy, z * 0.45, c);
-                        d.text(sx + 1, sy, s, 1, 0xffffff);
+                        d.text(sx + 1, sy, s, 1, 0xFFFFFFFF);
                     }
                 };
-                m2(0, 0, "C", 0xff9040, t2.save_camp.0, t2.save_camp.1);
-                m2(0, 0, "F", 0x60c0e0, t2.fountain.0, t2.fountain.1);
-                m2(0, 0, "G", 0xc0c0d0, t2.castle_gate.0, t2.castle_gate.1);
-                m2(0, 0, "T", 0xffd070, t2.throne.0, t2.throne.1);
+                m2(0, 0, "C", 0xFFFF9040, t2.save_camp.0, t2.save_camp.1);
+                m2(0, 0, "F", 0xFF60C0E0, t2.fountain.0, t2.fountain.1);
+                m2(0, 0, "G", 0xFFC0C0D0, t2.castle_gate.0, t2.castle_gate.1);
+                m2(0, 0, "T", 0xFFFFD070, t2.throne.0, t2.throne.1);
                 let ax = (mx + ((t2.arena_center.0 as f32 + 0.5) - self.pan_x) * z) as i32;
                 let ay = (my + ((t2.arena_center.1 as f32 + 0.5) - self.pan_y) * z) as i32;
                 d.ring(ax, ay, t2.arena_r as f32 * z, 2, rgba(255, 90, 90, 160));
@@ -563,78 +563,78 @@ impl EditorState {
         let w = EDITOR_TW;
         d.rect(0, 0, w, vh, rgba(14, 14, 22, 245));
         d.line(w - 1, 0, w - 1, vh, 1, rgba(90, 90, 130, 255));
-        d.text(8, 8, "LEVEL EDITOR", 2, 0xffd27d);
-        d.text(8, 24, "GM tool — edits persist to SQLite", 1, 0x9090a8);
+        d.text(8, 8, "LEVEL EDITOR", 2, 0xFFFFD27D);
+        d.text(8, 24, "GM tool — edits persist to SQLite", 1, 0xFF9090A8);
         let _ = font;
 
         // zone
         let zl = self.zone_label(self.zone);
-        d.text(8, 48, "Zone", 1, 0x9090a8);
-        d.text(8, 62, &format!("{} / {}", self.zone, zl), 1, 0xe8e8f0);
-        d.text(8, 76, "q/e cycle · 0-9 · a-g", 1, 0x707088);
+        d.text(8, 48, "Zone", 1, 0xFF9090A8);
+        d.text(8, 62, &format!("{} / {}", self.zone, zl), 1, 0xFFE8E8F0);
+        d.text(8, 76, "q/e cycle · 0-9 · a-g", 1, 0xFF707088);
         if self.zone != self.active_zone {
-            d.text(8, 90, &format!("you are in zone {} (edits still apply)", self.active_zone), 1, 0xffb060);
+            d.text(8, 90, &format!("you are in zone {} (edits still apply)", self.active_zone), 1, 0xFFFFB060);
         }
 
         // tools
-        d.text(8, 112, "Tools", 1, 0x9090a8);
+        d.text(8, 112, "Tools", 1, 0xFF9090A8);
         for (i, t) in TOOLS.iter().enumerate() {
             let y = 126 + i as i32 * 15;
             let cur = t == &self.tool;
             if cur {
                 d.rect(6, y - 2, w - 12, 13, rgba(255, 200, 60, 46));
             }
-            d.text(10, y, &TOOL_KEYS[i].to_string(), 1, if cur { 0xffd27d } else { 0x808098 });
-            d.text(24, y, TOOL_NAMES[i], 1, if cur { 0xffffff } else { 0xb0b0c8 });
+            d.text(10, y, &TOOL_KEYS[i].to_string(), 1, if cur { 0xFFFFD27D } else { 0xFF808098 });
+            d.text(24, y, TOOL_NAMES[i], 1, if cur { 0xFFFFFFFF } else { 0xFFB0B0C8 });
         }
         let ty = 126 + 9 * 15 + 4;
 
         // brush
-        d.text(8, ty, "Brush", 1, 0x9090a8);
+        d.text(8, ty, "Brush", 1, 0xFF9090A8);
         let mut y = ty + 14;
         d.rect(10, y + 1, 8, 8, biome_color(self.brush.biome));
-        d.text(24, y, &format!("biome: {} (b)", BIOME_NAMES[self.brush.biome.min(11) as usize]), 1, 0xd0d0e0);
+        d.text(24, y, &format!("biome: {} (b)", BIOME_NAMES[self.brush.biome.min(11) as usize]), 1, 0xFFD0D0E0);
         y += 14;
-        d.text(24, y, &format!("deco: {} (v)", DECO_NAMES[self.brush.deco.min(24) as usize]), 1, 0xd0d0e0);
+        d.text(24, y, &format!("deco: {} (v)", DECO_NAMES[self.brush.deco.min(24) as usize]), 1, 0xFFD0D0E0);
         y += 14;
         d.rect(10, y + 1, 8, 8, node_color(self.brush.node_ty));
-        d.text(24, y, &format!("node: {} (n)", NODE_NAMES[self.brush.node_ty.min(5) as usize]), 1, 0xd0d0e0);
+        d.text(24, y, &format!("node: {} (n)", NODE_NAMES[self.brush.node_ty.min(5) as usize]), 1, 0xFFD0D0E0);
         y += 14;
         let pt = if self.brush.portal_target == u32::MAX {
             "remove (t)".to_string()
         } else {
             format!("→ {} (t)", self.zone_label(self.brush.portal_target))
         };
-        d.text(24, y, &pt, 1, 0xd0d0e0);
+        d.text(24, y, &pt, 1, 0xFFD0D0E0);
         y += 14;
-        d.text(24, y, &format!("radius: {} (+/-)", self.radius), 1, 0xd0d0e0);
+        d.text(24, y, &format!("radius: {} (+/-)", self.radius), 1, 0xFFD0D0E0);
         y += 16;
 
         // actions
         d.rect(6, y, w - 12, 34, rgba(40, 90, 40, 90));
-        d.text(10, y + 3, "s  SAVE level", 1, 0x7dff7d);
-        d.text(10, y + 17, "x  RESET to procedural", 1, 0xff6d6d);
+        d.text(10, y + 3, "s  SAVE level", 1, 0xFF7DFF7D);
+        d.text(10, y + 17, "x  RESET to procedural", 1, 0xFFFF6D6D);
         y += 38;
-        d.text(8, y, "g grid · [ ] zoom", 1, 0x707088);
-        d.text(8, y + 13, "RMB pan · ESC close", 1, 0x707088);
+        d.text(8, y, "g grid · [ ] zoom", 1, 0xFF707088);
+        d.text(8, y + 13, "RMB pan · ESC close", 1, 0xFF707088);
 
         // pending + status
         if !self.pending.is_empty() {
-            d.text(8, vh - 40, &format!("{} edit(s) queued → press S", self.pending.len()), 1, 0xffb060);
+            d.text(8, vh - 40, &format!("{} edit(s) queued → press S", self.pending.len()), 1, 0xFFFFB060);
         }
         if self.status_t > 0.0 && !self.status.is_empty() {
             d.text(8, vh - 24, &self.status, 1, self.status_c);
         }
-        d.text(8, vh - 11, &format!("zoom {} @ ({:.0},{:.0})", self.zoom, self.pan_x, self.pan_y), 1, 0x55556a);
+        d.text(8, vh - 11, &format!("zoom {} @ ({:.0},{:.0})", self.zoom, self.pan_x, self.pan_y), 1, 0xFF55556A);
     }
 }
 
 // ------------------------------------------------------------------ palette
 pub fn biome_color(b: u8) -> u32 {
     match b {
-        0 => 0x3f7d3c, 1 => 0x2e5a28, 2 => 0xc8a45e, 3 => 0xd8e4ec, 4 => 0x4e5f3a,
-        5 => 0x2f5f8f, 6 => 0x8f7f5f, 7 => 0x9c9c9c, 8 => 0xa89c8c, 9 => 0x66666e,
-        10 => 0x7c4a4a, _ => 0x8c7c6a,
+        0 => 0xFF3F7D3C, 1 => 0xFF2E5A28, 2 => 0xFFC8A45E, 3 => 0xFFD8E4EC, 4 => 0xFF4E5F3A,
+        5 => 0xFF2F5F8F, 6 => 0xFF8F7F5F, 7 => 0xFF9C9C9C, 8 => 0xFFA89C8C, 9 => 0xFF66666E,
+        10 => 0xFF7C4A4A, _ => 0xFF8C7C6A,
     }
 }
 fn darken(c: u32, f: f32) -> u32 {
@@ -645,38 +645,38 @@ fn darken(c: u32, f: f32) -> u32 {
 }
 fn deco_color(dc: u8) -> u32 {
     match dc {
-        1 | 2 | 8 => 0x2f9c3f,
-        3 => 0x9a9a9a,
-        4 => 0x6f9c4a,
-        5 => 0xcfe8f0,
-        6 => 0x5fae6f,
-        7 => 0xd070c0,
-        9 => 0xa08050,
-        10 => 0xc05050,
-        11 => 0x5070c0,
-        12 => 0x8a6a40,
-        13 => 0xb09878,
-        14 => 0x7a5a30,
-        15 | 16 => 0xb8b8c8,
-        17 => 0x7088a0,
-        18 => 0xc0a050,
-        19 => 0xff8030,
-        20 => 0x60e8e0,
-        21 => 0x9a8a70,
-        22 => 0xb07850,
-        23 => 0xa080c0,
-        24 => 0xc03030,
-        _ => 0xffffff,
+        1 | 2 | 8 => 0xFF2F9C3F,
+        3 => 0xFF9A9A9A,
+        4 => 0xFF6F9C4A,
+        5 => 0xFFCFE8F0,
+        6 => 0xFF5FAE6F,
+        7 => 0xFFD070C0,
+        9 => 0xFFA08050,
+        10 => 0xFFC05050,
+        11 => 0xFF5070C0,
+        12 => 0xFF8A6A40,
+        13 => 0xFFB09878,
+        14 => 0xFF7A5A30,
+        15 | 16 => 0xFFB8B8C8,
+        17 => 0xFF7088A0,
+        18 => 0xFFC0A050,
+        19 => 0xFFFF8030,
+        20 => 0xFF60E8E0,
+        21 => 0xFF9A8A70,
+        22 => 0xFFB07850,
+        23 => 0xFFA080C0,
+        24 => 0xFFC03030,
+        _ => 0xFFFFFFFF,
     }
 }
 pub fn node_color(ty: u8) -> u32 {
     match ty {
-        0 => 0x8a5a2a,
-        1 => 0x9a9a9a,
-        2 => 0x7a8a9a,
-        3 => 0x4ac74a,
-        4 => 0xa0e040,
-        _ => 0xc050e0,
+        0 => 0xFF8A5A2A,
+        1 => 0xFF9A9A9A,
+        2 => 0xFF7A8A9A,
+        3 => 0xFF4AC74A,
+        4 => 0xFFA0E040,
+        _ => 0xFFC050E0,
     }
 }
 fn node_ch(ty: u8) -> String {
@@ -687,5 +687,26 @@ fn node_ch(ty: u8) -> String {
         3 => "H".to_string(),
         4 => "L".to_string(),
         _ => "G".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// every palette color the editor draws must carry an opaque alpha byte —
+    /// a 24-bit literal (alpha 0x00) blends to nothing in put() and never
+    /// draws
+    #[test]
+    fn palette_colors_are_opaque() {
+        for b in 0..12u8 {
+            assert_eq!(biome_color(b) >> 24, 0xFF, "biome {b}");
+        }
+        for dc in 0..25u8 {
+            assert_eq!(deco_color(dc) >> 24, 0xFF, "deco {dc}");
+        }
+        for nt in 0..6u8 {
+            assert_eq!(node_color(nt) >> 24, 0xFF, "node {nt}");
+        }
     }
 }

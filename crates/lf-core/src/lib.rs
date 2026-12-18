@@ -221,11 +221,16 @@ pub fn fbm(n: &ValueNoise, x: f32, y: f32, oct: u32) -> f32 {
 }
 
 // ----------------------------------------------------------------------------
-// Color (packed RGBA u32, stored as 0xAABBGGRR for framebuffer friendliness)
+// Color (packed RGBA u32, 0xAARRGGBB — R in byte 2, B in byte 0)
 // ----------------------------------------------------------------------------
+/// Pixel words are 0xAARRGGBB everywhere: R in byte 2, B in byte 0 — the
+/// little-endian memory bytes are [B,G,R,A], what a 32bpp BI_RGB DIB wants
+/// (desktop StretchDIBits) and what aetheria.js's blit swaps into canvas
+/// ImageData order. The rasterizer blends lane-wise, so it is convention-
+/// agnostic; the packer/accessors/raw literals define the convention.
 #[inline]
 pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | r as u32
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 #[inline]
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -236,11 +241,11 @@ pub fn with_alpha(c: u32, a: u8) -> u32 {
     (c & 0x00FFFFFF) | ((a as u32) << 24)
 }
 #[inline]
-pub fn c_r(c: u32) -> u8 { (c & 0xFF) as u8 }
+pub fn c_r(c: u32) -> u8 { ((c >> 16) & 0xFF) as u8 }
 #[inline]
 pub fn c_g(c: u32) -> u8 { ((c >> 8) & 0xFF) as u8 }
 #[inline]
-pub fn c_b(c: u32) -> u8 { ((c >> 16) & 0xFF) as u8 }
+pub fn c_b(c: u32) -> u8 { (c & 0xFF) as u8 }
 #[inline]
 pub fn c_a(c: u32) -> u8 { ((c >> 24) & 0xFF) as u8 }
 #[inline]
@@ -1380,5 +1385,34 @@ mod font_tests {
         crate::raster::rasterize(&mut fb, 64, 32, &d, &f, &ImageStore::new());
         let lit = fb.iter().filter(|&&v| v != 0).count();
         assert!(lit >= 50, "text drew {lit} px, expected >= 50");
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    /// the framebuffer convention: 0xAARRGGBB — R in byte 2, B in byte 0.
+    /// Both presentation paths (desktop StretchDIBits, the web blit) read
+    /// little-endian memory bytes [B,G,R,A]; a packer that puts R in the low
+    /// byte R/B-swaps every color on screen.
+    #[test]
+    fn rgba_packs_argb_and_accessors_agree() {
+        assert_eq!(rgba(0x12, 0x34, 0x56, 0xFF), 0xFF123456);
+        assert_eq!(rgb(0x12, 0x34, 0x56), 0xFF123456);
+        assert_eq!(c_r(0xFF123456), 0x12);
+        assert_eq!(c_g(0xFF123456), 0x34);
+        assert_eq!(c_b(0xFF123456), 0x56);
+        assert_eq!(c_a(0xFF123456), 0xFF);
+    }
+
+    /// an opaque rect lands its word verbatim in the framebuffer: 0xAARRGGBB
+    #[test]
+    fn rect_fill_stores_argb_words() {
+        let mut fb = vec![0u32; 64 * 32];
+        let mut d = DrawList::default();
+        d.rect(4, 4, 8, 8, rgba(200, 50, 40, 255));
+        crate::raster::rasterize(&mut fb, 64, 32, &d, &Font::new(), &ImageStore::new());
+        assert_eq!(fb[5 * 64 + 5], 0xFFC83228);
     }
 }

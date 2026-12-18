@@ -280,8 +280,8 @@ pub extern "C" fn a_backspace() {
 // ---- framebuffer ----
 
 /// Pointer to the RGBA framebuffer (u32 0xAARRGGBB; on little-endian the
-/// byte order is B,G,R,A — exactly canvas ImageData order). Byte length =
-/// a_fb_bytes().
+/// bytes are B,G,R,A — what a 32bpp BI_RGB DIB wants; aetheria.js's blit
+/// swaps R/B into canvas ImageData order). Byte length = a_fb_bytes().
 #[no_mangle]
 pub extern "C" fn a_fb_ptr() -> u32 {
     unsafe { app().fb.as_ptr() as u32 }
