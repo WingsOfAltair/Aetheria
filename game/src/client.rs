@@ -2104,7 +2104,8 @@ impl Client {
             self.lmb_edge = false;
             if self.panel == 0 && self.me != 0 {
                 // nearest monster OR player within 3.5 — AI players can be
-                // attacked (and answer back), so they share the pick
+                // attacked (and answer back), so they share the pick; a
+                // party-mate is not picked: no friendly fire inside a party
                 let me_p = self.players.iter().find(|p| p.id == self.me);
                 let target = match me_p {
                     Some(mp) => {
@@ -2115,7 +2116,7 @@ impl Client {
                                 best = Some((d, m.id));
                             }
                         }
-                        for p2 in self.players.iter().filter(|p2| p2.zone == mp.zone && !p2.dead && p2.id != self.me) {
+                        for p2 in self.players.iter().filter(|p2| p2.zone == mp.zone && !p2.dead && p2.id != self.me && !(p2.party != 0 && p2.party == mp.party)) {
                             let d = ((p2.x - mp.x).powi(2) + (p2.y - mp.y).powi(2)).sqrt();
                             if d <= 3.5 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
                                 best = Some((d, p2.id));
@@ -2200,9 +2201,11 @@ impl Client {
                 best = Some((d, m.id));
             }
         }
-        // players too — the crosshair can pick AI players (they answer back)
+        // players too — the crosshair can pick AI players (they answer back);
+        // party-mates are skipped, matching the attack pick
+        let my_party = self.players.iter().find(|p| p.id == self.me).map(|p| p.party).unwrap_or(0);
         for p in &self.players {
-            if p.zone != self.zone || p.dead || p.id == self.me {
+            if p.zone != self.zone || p.dead || p.id == self.me || (p.party != 0 && p.party == my_party) {
                 continue;
             }
             let d = ((p.x - wx as f32).powi(2) + (p.y - wy as f32).powi(2)).sqrt();
@@ -2577,6 +2580,31 @@ mod tests {
         let f = frames(&c);
         assert!(
             f.iter().any(|(id, p)| *id == M_ATTACK && p.starts_with(&8u32.to_le_bytes())),
+            "{f:?}"
+        );
+    }
+
+    /// the attack pick skips party-mates: a party wall is not a target — with
+    /// only a party-mate in reach the pick sends target 0 (the server then
+    /// falls back to its own monster search)
+    #[test]
+    fn attack_pick_skips_party_mates() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c); // me = 7 at (0, 0)
+        c.players.push(CPlayer {
+            id: 8, name: "matebot".into(), cls: 0, zone: 0, level: 1, x: 1.0, y: 0.0,
+            hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: true, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 8,
+        });
+        c.players[0].party = 8; // me joins the party anchored at 8
+        c.lmb_edge = true;
+        c.update(0.016);
+        let f = frames(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_ATTACK && p.starts_with(&0u32.to_le_bytes())),
             "{f:?}"
         );
     }

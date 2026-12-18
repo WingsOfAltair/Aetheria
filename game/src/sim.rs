@@ -611,6 +611,13 @@ impl WorldSim {
     pub fn player_mut(&mut self, id: u32) -> Option<&mut Player> {
         self.players.iter_mut().find(|p| p.id == id)
     }
+    /// two players are party-mates — the party field carries the anchor pid
+    /// (0 = solo), so mates carry the same non-zero party id. Party-mates
+    /// never damage each other: no friendly fire inside a party
+    pub fn same_party(&self, a: u32, b: u32) -> bool {
+        let pa = self.player(a).map(|p| p.party).unwrap_or(0);
+        pa != 0 && pa == self.player(b).map(|p| p.party).unwrap_or(0)
+    }
     pub fn monster(&self, id: u32) -> Option<&Monster> {
         self.monsters.iter().find(|m| m.id == id)
     }
@@ -1673,11 +1680,13 @@ impl WorldSim {
             return;
         }
         // target resolution: a monster, or a player — AI players (and anyone
-        // else standing there) can be swung at and shot; the bot answers back
+        // else standing there) can be swung at and shot; the bot answers back.
+        // A party-mate is off-limits: no friendly fire inside a party — the
+        // swing/shot passes through and the cooldown is not burned
         let (mx, my, mrge) = match self.monster(tid) {
             Some(m) => (m.x, m.y, m.size),
             None => match self.player(tid) {
-                Some(tp) if tp.zone == zone && !tp.dead && tp.id != p.id => (tp.x, tp.y, 0.5),
+                Some(tp) if tp.zone == zone && !tp.dead && tp.id != p.id && !self.same_party(p.id, tid) => (tp.x, tp.y, 0.5),
                 _ => return,
             },
         };
@@ -2294,9 +2303,12 @@ impl WorldSim {
                     } else {
                         // no monster in the way: the shot can hit a player —
                         // arrows land on AI players (and anyone else standing
-                        // there); the shooter never eats their own shot
+                        // there); the shooter never eats their own shot, and a
+                        // party-mate is skipped: the bolt passes through the
+                        // party wall and lands on whoever stands behind it
+                        let owner_party = self.player(pr.owner).map(|p| p.party).unwrap_or(0);
                         let hit_pid = self.players.iter()
-                            .filter(|pl| !pl.dead && pl.zone == pr.zone && pl.id != pr.owner)
+                            .filter(|pl| !pl.dead && pl.zone == pr.zone && pl.id != pr.owner && !(pl.party != 0 && pl.party == owner_party))
                             .find(|pl| dist(pl.x, pl.y, pr.x, pr.y) < 0.5 + 0.35)
                             .map(|pl| pl.id);
                         if let Some(hid) = hit_pid {
@@ -3803,5 +3815,104 @@ mod tests {
         assert!(sim.loot_rolls.is_empty(), "the deadline resolved the roll");
         let inv = &sim.player(a).unwrap().inv;
         assert!(inv.iter().any(|i| i.key == "wood"), "the only roller won: {:?}", inv);
+    }
+
+    // ---- friendly fire ---------------------------------------------------------
+
+    /// a melee swing at a party-mate whiffs: the target resolves to nothing —
+    /// no damage, no cooldown burned. Control: the same swing lands once the
+    /// mate steps out of the party
+    #[test]
+    fn melee_party_mates_do_not_hit_each_other() {
+        let (mut sim, a, b) = party_sim();
+        sim.player_mut(a).unwrap().party = a;
+        sim.player_mut(b).unwrap().party = a;
+        {
+            let pb = sim.player_mut(b).unwrap();
+            pb.def = 0.0;
+            pb.dodge = 0.0;
+        }
+        let hp0 = sim.player(b).unwrap().hp;
+        // a swings at b — 2 tiles apart, inside melee range (rge 1.9 + 0.8)
+        let mut op = sim.player(a).cloned().unwrap();
+        sim.do_attack(&mut op, b);
+        assert_eq!(sim.player(b).unwrap().hp, hp0, "a party-mate swing must not land");
+        assert_eq!(sim.player(a).unwrap().atk_cd, 0.0, "the whiff must not burn the cooldown");
+        // control: b steps out of the party — the same swing lands
+        sim.player_mut(b).unwrap().party = 0;
+        let mut op = sim.player(a).cloned().unwrap();
+        sim.do_attack(&mut op, b);
+        assert!(sim.player(b).unwrap().hp < hp0, "an un-partyed mate still takes the swing");
+    }
+
+    /// a ranged shot aimed at a party-mate never leaves the hand: the target
+    /// resolves to nothing — no bolt flies, no cooldown burns
+    #[test]
+    fn ranged_shot_at_a_party_mate_never_leaves_the_hand() {
+        let (mut sim, a, b) = party_sim();
+        sim.player_mut(a).unwrap().party = a;
+        sim.player_mut(b).unwrap().party = a;
+        sim.player_mut(a).unwrap().cls = 1; // mage: ranged basic attack
+        let hp0 = sim.player(b).unwrap().hp;
+        let mut op = sim.player(a).cloned().unwrap();
+        sim.do_attack(&mut op, b);
+        assert!(sim.projs.is_empty(), "no bolt at a party-mate: {} bolts in flight", sim.projs.len());
+        assert_eq!(sim.player(b).unwrap().hp, hp0, "the shot must not land");
+        assert_eq!(sim.player(a).unwrap().atk_cd, 0.0, "the whiff must not burn the cooldown");
+    }
+
+    /// a bolt flying down the line passes through a party wall: the shooter's
+    /// bolt skips the party-mate standing in the way and lands on the
+    /// un-partyed player behind them
+    #[test]
+    fn a_bolt_passes_through_a_party_wall() {
+        let (mut sim, a, b) = party_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        let c = sim.spawn_player("stranger".into(), 0, 1, 0, None);
+        let zone = sim.player(a).unwrap().zone;
+        {
+            let pa = sim.player_mut(a).unwrap();
+            pa.x = lx;
+            pa.y = ly;
+            pa.party = a;
+        }
+        {
+            let pb = sim.player_mut(b).unwrap();
+            pb.x = lx + 2.0;
+            pb.y = ly;
+            pb.party = a;
+            pb.def = 0.0;
+            pb.dodge = 0.0;
+        }
+        {
+            let pc = sim.player_mut(c).unwrap();
+            pc.zone = zone;
+            pc.x = lx + 4.0;
+            pc.y = ly;
+            pc.def = 0.0;
+            pc.dodge = 0.0;
+        }
+        let (hp_b0, hp_c0) = (sim.player(b).unwrap().hp, sim.player(c).unwrap().hp);
+        // a bolt from a flying down the lane, straight at c
+        sim.projs.push(Proj {
+            x: lx,
+            y: ly,
+            vx: 11.0,
+            vy: 0.0,
+            owner: a,
+            is_monster: false,
+            atk: 12.0,
+            mult: 1.0,
+            crit: 0.0,
+            aoe: 0.0,
+            kind: 0,
+            life: 0.85,
+            zone,
+        });
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.player(b).unwrap().hp, hp_b0, "the bolt must pass through the party-mate");
+        assert!(sim.player(c).unwrap().hp < hp_c0, "the bolt must land on the stranger behind");
     }
 }
