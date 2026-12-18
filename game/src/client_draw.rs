@@ -1577,11 +1577,13 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             d.circle(sx - 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
             d.circle(sx + 2, sy - 1, 1.0, rgba(255, 220, 120, 255));
         }
-        // hp bar — red for every hostile (monsters and enemy NPCs alike)
+        // hp bar — red once the monster has a target (aggroed, or fighting
+        // back after being hit); blue while it wanders idle
         let frac = (m.hp / m.maxhp).clamp(0.0, 1.0);
         let bar_y = if m.humanoid { sy - 17 } else { sy - r as i32 - 8 };
         d.rect(sx - 8, bar_y, 16, 3, rgba(30, 10, 10, 255));
-        d.rect(sx - 8, bar_y, (16.0 * frac) as i32, 3, rgba(210, 50, 50, 255));
+        d.rect(sx - 8, bar_y, (16.0 * frac) as i32, 3,
+            if m.target != 0 { rgba(210, 50, 50, 255) } else { rgba(70, 140, 230, 255) });
         // name: bosses and enemy NPCs carry theirs
         let name = (m.boss || m.humanoid)
             .then(|| monster(&m.key).map(|md| md.name.to_string()).unwrap_or(m.key.clone()))
@@ -1683,9 +1685,17 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         }
         let frac = (p.hp / p.maxhp).clamp(0.0, 1.0);
         d.rect(sx - 9, sy - 16, 18, 3, rgba(20, 20, 26, 255));
-        // AI NPCs (bots) carry a blue bar; real players stay green
+        // AI NPCs (bots) carry a blue bar; real players stay green. A bot
+        // fighting back — attacked or aggroed, p.target is its fight-foe —
+        // turns red.
         d.rect(sx - 9, sy - 16, (18.0 * frac) as i32, 3,
-            if p.bot { rgba(70, 140, 230, 255) } else { rgba(90, 200, 90, 255) });
+            if p.bot && p.target != 0 {
+                rgba(210, 50, 50, 255)
+            } else if p.bot {
+                rgba(70, 140, 230, 255)
+            } else {
+                rgba(90, 200, 90, 255)
+            });
         if p.dead {
             d.textc(sx, sy, "x_x", 1, rgba(255, 255, 255, 200));
         }
@@ -1698,6 +1708,11 @@ fn world(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
             if let Some(m) = c.monsters.iter().find(|m| m.id == tid) {
                 let sx = px(m.x);
                 let sy = py(m.y);
+                d.ring(sx, sy, 9.0, 1, rgba(255, 255, 255, 160));
+            } else if let Some(p) = c.players.iter().find(|p| p.id == tid) {
+                // AI players are pickable too — they answer back
+                let sx = px(p.x);
+                let sy = py(p.y);
                 d.ring(sx, sy, 9.0, 1, rgba(255, 255, 255, 160));
             }
         }
@@ -3759,5 +3774,104 @@ mod options_menu_tests {
         let i3 = Inp { edges: { let mut e = [false; 256]; e[K_ESCAPE as usize] = true; e }, chars: Vec::new(), ..i2 };
         draw_frame(&mut c, &i3, 960, 600, &mut d);
         assert_eq!(c.panel, 0, "Escape closes the friends panel");
+    }
+}
+
+#[cfg(test)]
+mod aggro_bar_tests {
+    use super::*;
+    use crate::client::{CPlayer, CMonster};
+    use lf_core::Op;
+
+    fn world_frame(c: &mut Client) -> DrawList<'_> {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: 0,
+            mouse_y: 0,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: Vec::new(),
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+        d
+    }
+
+    /// the fill-rect color of a bar at (x, y) with the given width — half-HP
+    /// entities fill half the track, so the bg rect never matches
+    fn bar_color(d: &DrawList, x: i32, y: i32, w: i32) -> Option<u32> {
+        d.ops.iter().find_map(|op| match op {
+            Op::Rect { x: rx, y: ry, w: rw, c, .. } if *rx == x && *ry == y && *rw == w => Some(*c),
+            _ => None,
+        })
+    }
+
+    fn rider(c: &mut Client) {
+        c.me = 7;
+        c.players.push(CPlayer {
+            id: 7, name: "hero".into(), cls: 0, zone: 0, level: 1, x: 0.0, y: 0.0,
+            hp: 0.5, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
+        });
+    }
+
+    fn bot(c: &mut Client, id: u32, x: f32, target: u32) {
+        c.players.push(CPlayer {
+            id, name: "bot".into(), cls: 0, zone: 0, level: 1, x, y: 0.0,
+            hp: 0.5, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: true, gm: false, combo: false, target, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
+        });
+    }
+
+    /// the bar color is the aggro state: a bot's bar is blue while peaceful,
+    /// red while it fights a player foe (p.target); real players stay green
+    #[test]
+    fn bot_bar_is_blue_peaceful_and_red_fighting() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        c.map_w = 64; // the world view early-returns on an unloaded map
+        c.map_h = 64;
+        rider(&mut c); // (0,0) — green bar
+        bot(&mut c, 8, 1.0, 0); // (1,0) — blue bar (peaceful)
+        bot(&mut c, 9, 2.0, 7); // (2,0) — red bar (fighting a foe)
+        let d = world_frame(&mut c);
+        // screen: sx = x*16 + 480, sy = 300; bar y = sy-16 = 284; fill w = 9 (hp 0.5)
+        assert_eq!(bar_color(&d, 480 - 9, 284, 9), Some(rgba(90, 200, 90, 255)), "real players stay green");
+        assert_eq!(bar_color(&d, 1 * 16 + 480 - 9, 284, 9), Some(rgba(70, 140, 230, 255)), "a peaceful bot is blue");
+        assert_eq!(bar_color(&d, 2 * 16 + 480 - 9, 284, 9), Some(rgba(210, 50, 50, 255)), "a fighting bot is red");
+    }
+
+    /// monster bars: red once it has a target (aggroed, or fighting back
+    /// after being hit); blue while it wanders idle
+    #[test]
+    fn monster_bar_is_red_when_aggroed_and_blue_when_idle() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        c.map_w = 64; // the world view early-returns on an unloaded map
+        c.map_h = 64;
+        c.monsters.push(CMonster {
+            id: 3, key: "slime".into(), zone: 0, x: 1.0, y: 0.0,
+            hp: 0.5, maxhp: 1.0, level: 1, size: 0.55,
+            boss: false, enraged: false, ranged: false, humanoid: false, target: 0,
+        });
+        c.monsters.push(CMonster {
+            id: 4, key: "slime".into(), zone: 0, x: 2.0, y: 0.0,
+            hp: 0.5, maxhp: 1.0, level: 1, size: 0.55,
+            boss: false, enraged: false, ranged: false, humanoid: false, target: 7,
+        });
+        let d = world_frame(&mut c);
+        // slime r = 4 + 0.55*3.5 = 5.925 → bar_y = sy - 5 - 8 = 287; fill w = 8
+        assert_eq!(bar_color(&d, 1 * 16 + 480 - 8, 287, 8), Some(rgba(70, 140, 230, 255)), "an idle monster is blue");
+        assert_eq!(bar_color(&d, 2 * 16 + 480 - 8, 287, 8), Some(rgba(210, 50, 50, 255)), "an aggroed monster is red");
     }
 }

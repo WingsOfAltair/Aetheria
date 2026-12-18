@@ -2103,21 +2103,26 @@ impl Client {
         if self.lmb_edge {
             self.lmb_edge = false;
             if self.panel == 0 && self.me != 0 {
-                // nearest monster in range in my zone
+                // nearest monster OR player within 3.5 — AI players can be
+                // attacked (and answer back), so they share the pick
                 let me_p = self.players.iter().find(|p| p.id == self.me);
                 let target = match me_p {
-                    Some(mp) => self
-                        .monsters
-                        .iter()
-                        .filter(|m| m.zone == mp.zone && m.hp > 0.0)
-                        .filter_map(|m| {
+                    Some(mp) => {
+                        let mut best: Option<(f32, u32)> = None;
+                        for m in self.monsters.iter().filter(|m| m.zone == mp.zone && m.hp > 0.0) {
                             let d = ((m.x - mp.x).powi(2) + (m.y - mp.y).powi(2)).sqrt();
-                            Some((d, m.id))
-                        })
-                        .filter(|(d, _)| *d <= 3.5)
-                        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|(_, id)| id)
-                        .unwrap_or(0),
+                            if d <= 3.5 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                                best = Some((d, m.id));
+                            }
+                        }
+                        for p2 in self.players.iter().filter(|p2| p2.zone == mp.zone && !p2.dead && p2.id != self.me) {
+                            let d = ((p2.x - mp.x).powi(2) + (p2.y - mp.y).powi(2)).sqrt();
+                            if d <= 3.5 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                                best = Some((d, p2.id));
+                            }
+                        }
+                        best.map(|(_, id)| id).unwrap_or(0)
+                    }
                     None => 0,
                 };
                 self.send_attack(target);
@@ -2193,6 +2198,16 @@ impl Client {
             let d = ((m.x - wx as f32).powi(2) + (m.y - wy as f32).powi(2)).sqrt();
             if d < 1.5 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
                 best = Some((d, m.id));
+            }
+        }
+        // players too — the crosshair can pick AI players (they answer back)
+        for p in &self.players {
+            if p.zone != self.zone || p.dead || p.id == self.me {
+                continue;
+            }
+            let d = ((p.x - wx as f32).powi(2) + (p.y - wy as f32).powi(2)).sqrt();
+            if d < 1.5 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, p.id));
             }
         }
         best.map(|(_, id)| id).unwrap_or(0)
@@ -2541,6 +2556,29 @@ mod tests {
         c.toggle_mount();
         c.toggle_run();
         assert!(c.tx.is_empty());
+    }
+
+    /// the attack pick includes players: an AI player within 3.5 is attacked
+    /// (and answers back) even with no monster around
+    #[test]
+    fn attack_selects_a_nearby_player_too() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        rider(&mut c); // me = 7 at (0, 0)
+        c.players.push(CPlayer {
+            id: 8, name: "foebot".into(), cls: 0, zone: 0, level: 1, x: 1.0, y: 0.0,
+            hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: true, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
+        });
+        c.lmb_edge = true;
+        c.update(0.016);
+        let f = frames(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == M_ATTACK && p.starts_with(&8u32.to_le_bytes())),
+            "{f:?}"
+        );
     }
 
     /// the humanoid flag rides the monster flags byte (bit 3): the client

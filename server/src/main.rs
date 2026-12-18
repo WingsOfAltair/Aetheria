@@ -2477,4 +2477,57 @@ mod tests {
             "alice gets the block refusal notice"
         );
     }
+
+    /// the aggro target must survive the wire: the monster's bar is red while
+    /// it fights a player (m.target != 0) and blue while it wanders idle, so
+    /// `m.target` riding encode_ent_upd → Client::apply is the whole feature.
+    /// Round-trip it: sim aggro → server encode → client decode.
+    #[test]
+    fn monster_aggro_target_survives_the_wire() {
+        let mut h = Harness::new("aggro_wire");
+        let pid = h.world.sim.spawn_player("aggrobot".into(), 0, 1, 0, None);
+        let p = h.world.sim.player(pid).unwrap();
+        // slime (aggro 5) three tiles away → it aggros the player
+        let mid = h.world.sim.spawn_monster(0, "slime", p.x + 3.0, p.y, 0.0);
+        for _ in 0..30 {
+            h.world.sim.step();
+        }
+        assert_eq!(
+            h.world.sim.monster(mid).unwrap().target, pid,
+            "the monster must aggro the player"
+        );
+        // encode → client decode: the target must ride the wire intact
+        let f = h.world.encode_ent_upd();
+        // TEMP DEBUG: dump the monster-record region of the payload
+        {
+            let sim_t = h.world.sim.monster(mid).unwrap().target;
+            println!("DEBUG monsters.len={} monsters[0].target={}", h.world.sim.monsters.len(), h.world.sim.monsters[0].target);
+            // locate the record by scanning for the key bytes
+            let keyb = h.world.sim.monsters[0].key.as_bytes();
+            let mut pos = None;
+            for i in 0..f.len() {
+                if f.len() - i >= 51 && f[i..i + 4] == mid.to_le_bytes() && &f[i + 4..i + 9] == keyb {
+                    pos = Some(i);
+                    break;
+                }
+            }
+            match pos {
+                Some(p) => println!("DEBUG rec@{} target_bytes={:02x?} pid_bytes={:02x?}", p, &f[p + 47..p + 51], &pid.to_le_bytes()),
+                None => println!("DEBUG rec not found"),
+            }
+            let _ = sim_t;
+        }
+        let mut c = lf_game::client::Client::default();
+        c.apply(M_ENT_UPD, &f[4..]);
+        println!(
+            "decoded monster: target={} id={} zone={} hp={:?} maxhp={:?} size={} humanoid={}",
+            c.monsters[0].target, c.monsters[0].id, c.monsters[0].zone,
+            c.monsters[0].hp, c.monsters[0].maxhp, c.monsters[0].size, c.monsters[0].humanoid
+        );
+        println!(
+            "decoded player: target={} id={} name={}",
+            c.players[0].target, c.players[0].id, c.players[0].name
+        );
+        assert_eq!(c.monsters[0].target, pid, "the aggro target must survive the wire");
+    }
 }

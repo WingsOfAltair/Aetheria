@@ -19,6 +19,10 @@ pub struct BotBrain {
     pub decide_t: f32,
     pub state: u8, // 0 wander, 1 hunt, 2 gather, 3 travel, 4 recover
     pub target: u32,
+    /// fight-foe: the player id whose hit set this bot fighting back (0 =
+    /// none). Outranks `target` (the hunt) while it lives — death, a zone
+    /// change or the leash dropping it ends the fight.
+    pub foe_pid: u32,
     pub node_id: u32,
     pub goal_x: f32,
     pub goal_y: f32,
@@ -29,6 +33,9 @@ pub struct BotBrain {
     pub quest_t: f32,
 }
 
+/// a fight-foe further than this drops — the bot goes back to business
+const FOE_LEASH: f32 = 16.0;
+
 impl BotBrain {
     pub fn new(style: u32, rng: &mut Rng) -> Self {
         BotBrain {
@@ -37,6 +44,7 @@ impl BotBrain {
             decide_t: rng.f32() * 0.5,
             state: 0,
             target: 0,
+            foe_pid: 0,
             node_id: 0,
             goal_x: 0.0,
             goal_y: 0.0,
@@ -291,7 +299,39 @@ fn bot_tick_one(sim: &mut WorldSim, idx: usize, mut brain: BotBrain) {
         }
     }
 
-    // combat
+    // combat — player retaliation first: a bot that got attacked fights its
+    // attacker back. The foe outranks the hunt while it lives; death, a zone
+    // change or the leash dropping it ends the fight.
+    if brain.foe_pid != 0 {
+        let foe = sim.player(brain.foe_pid).map(|f| (f.x, f.y, f.zone, f.dead));
+        match foe {
+            Some((fx, fy, fzone, fdead)) if !fdead && fzone == zone => {
+                let d = dist(x, y, fx, fy);
+                if d > FOE_LEASH {
+                    brain.foe_pid = 0; // out of leash — back to business
+                } else if brain.attack_t <= 0.0 {
+                    let ranged = sim.players[idx].is_ranged();
+                    let in_range = if ranged {
+                        d <= 6.5
+                    } else {
+                        d <= sim.players[idx].rge + 0.7 + 0.5 * 0.4
+                    };
+                    if in_range {
+                        sim.add_action(pid, Action::Attack(brain.foe_pid));
+                        brain.attack_t = 0.5 / brain.skill;
+                        if !ranged {
+                            brain.go = false; // hold position while melee
+                        }
+                    } else {
+                        (brain.goal_x, brain.goal_y, brain.go) = (fx, fy, true);
+                    }
+                }
+            }
+            _ => brain.foe_pid = 0,
+        }
+    }
+
+    // combat — hunt
     if brain.target != 0 && brain.attack_t <= 0.0 {
         let (alive, mx, my, mrge) = match sim.monster(brain.target) {
             Some(m) if m.hp > 0.0 && m.zone == zone => (true, m.x, m.y, m.size),
@@ -319,6 +359,9 @@ fn bot_tick_one(sim: &mut WorldSim, idx: usize, mut brain: BotBrain) {
         }
     }
 
+    // the fight-foe rides p.target: the client paints the bot's bar red while
+    // it is answering an attack (0 = blue "peaceful")
+    sim.players[idx].target = brain.foe_pid;
     sim.players[idx].bot = Some(brain);
 }
 
@@ -346,6 +389,12 @@ fn bot_decide(sim: &mut WorldSim, idx: usize, brain: &mut BotBrain) {
     }
 
     let pid = sim.players[idx].id;
+
+    // a bot with a fight-foe keeps fighting it — no re-tasking until the foe
+    // drops (death, zone change or leash)
+    if brain.foe_pid != 0 {
+        return;
+    }
 
     if style == 1 {
         // ---------------- trader ----------------
@@ -424,8 +473,16 @@ fn bot_decide(sim: &mut WorldSim, idx: usize, brain: &mut BotBrain) {
             brain.state = 1;
             brain.go = true;
         } else if brain.target != 0 {
-            brain.target = 0;
-            wander(sim, brain, zone, x, y);
+            // keep a target find_monster_near skipped (it filters by level)
+            // while it is still alive here — a monster that bit us answers
+            // its bite even when it outruns our level
+            let keep = sim.monster(brain.target).map(|m| m.hp > 0.0 && m.zone == zone).unwrap_or(false);
+            if keep {
+                brain.state = 1;
+            } else {
+                brain.target = 0;
+                wander(sim, brain, zone, x, y);
+            }
         } else {
             wander(sim, brain, zone, x, y);
         }

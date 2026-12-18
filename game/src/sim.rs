@@ -1672,9 +1672,14 @@ impl WorldSim {
         if tid == 0 {
             return;
         }
+        // target resolution: a monster, or a player — AI players (and anyone
+        // else standing there) can be swung at and shot; the bot answers back
         let (mx, my, mrge) = match self.monster(tid) {
             Some(m) => (m.x, m.y, m.size),
-            None => return,
+            None => match self.player(tid) {
+                Some(tp) if tp.zone == zone && !tp.dead && tp.id != p.id => (tp.x, tp.y, 0.5),
+                _ => return,
+            },
         };
         let d = dist(x, y, mx, my);
         let (pid, cls, rge, combo, combo_t) = (p.id, p.cls, p.rge, p.combo, p.combo_t);
@@ -1710,7 +1715,11 @@ impl WorldSim {
             if d > rge + 0.6 + mrge * 0.4 {
                 return; // out of range — swing whiffs
             }
-            self.hit_monster(p, tid, cdef.mult, cdef.knock, cdef.stun, 0, 1);
+            if self.monster(tid).is_some() {
+                self.hit_monster(p, tid, cdef.mult, cdef.knock, cdef.stun, 0, 1);
+            } else {
+                self.hit_player(p, tid, cdef.mult);
+            }
         }
     }
 
@@ -1848,6 +1857,10 @@ impl WorldSim {
         {
             let Some(mm) = self.monsters.iter_mut().find(|m| m.id == mid) else { return };
             mm.hp -= res.dmg;
+            // aggro on hit: the monster starts fighting its attacker back —
+            // the last hitter becomes the target (the aggro loop re-picks when
+            // it drops: death, zone change, leash)
+            mm.target = p.id;
             if stun > 0.0 {
                 mm.stunned = stun.max(mm.stunned);
             }
@@ -1867,6 +1880,51 @@ impl WorldSim {
         if self.monster(mid).map(|m| m.hp <= 0.0).unwrap_or(false) {
             self.kill_monster(p, mid);
         }
+    }
+
+    /// apply a melee hit from player to player — the swing at an AI player (or
+    /// anyone else targeted): damage, the bot's retaliation note, death check
+    fn hit_player(&mut self, p: &mut Player, tid: u32, mult: f32) {
+        let (tdef, tdodge) = match self.player(tid) {
+            Some(tp) => (tp.def, tp.dodge),
+            None => return,
+        };
+        let (atk, _d, crit, _dg) = p.stats_eff();
+        let res = calc_damage(atk, tdef, mult, crit, tdodge, &mut self.rng);
+        if res.dodged {
+            return;
+        }
+        if let Some(tp) = self.player_mut(tid) {
+            tp.hp -= res.dmg;
+        }
+        self.ev(SimEvent::Damage { src: p.id, dst: tid, amount: res.dmg as u32, crit: res.crit, kind: 0 });
+        // the bot fights its attacker back
+        self.note_player_hit(tid, p.id, 0);
+        if self.player(tid).map(|t| t.hp <= 0.0).unwrap_or(false) {
+            self.kill_player(tid, p.id);
+        }
+    }
+
+    /// a hit landed on a player: bots fight back. A player attacker becomes
+    /// the bot's fight-foe (it answers the swing); a monster attacker becomes
+    /// its hunt target when it has none (it answers the bite). The fight-foe
+    /// rides p.target so the client paints the red "hostile" bar.
+    fn note_player_hit(&mut self, dst: u32, src_pid: u32, src_mon: u32) {
+        let Some(p) = self.player_mut(dst) else { return };
+        if p.bot.is_none() {
+            return;
+        }
+        if src_pid != 0 {
+            p.bot.as_mut().unwrap().foe_pid = src_pid;
+        } else if src_mon != 0 {
+            let br = p.bot.as_mut().unwrap();
+            if br.target == 0 {
+                br.target = src_mon;
+            }
+        }
+        // a bot mid-gather drops everything when struck
+        p.gather_node = 0;
+        p.gather_t = 0.0;
     }
 
     pub fn monster_mut(&mut self, id: u32) -> Option<&mut Monster> {
@@ -2207,6 +2265,7 @@ impl WorldSim {
                                 p2.hp -= res.dmg;
                             }
                             self.ev(SimEvent::Damage { src: pr.owner, dst: hit_pid, amount: res.dmg as u32, crit: res.crit, kind: 4 });
+                            self.note_player_hit(hit_pid, 0, pr.owner);
                             if self.player(hit_pid).map(|p2| p2.hp <= 0.0).unwrap_or(false) {
                                 self.kill_player(hit_pid, pr.owner);
                             }
@@ -2232,6 +2291,29 @@ impl WorldSim {
                             }
                         }
                         dead = true;
+                    } else {
+                        // no monster in the way: the shot can hit a player —
+                        // arrows land on AI players (and anyone else standing
+                        // there); the shooter never eats their own shot
+                        let hit_pid = self.players.iter()
+                            .filter(|pl| !pl.dead && pl.zone == pr.zone && pl.id != pr.owner)
+                            .find(|pl| dist(pl.x, pl.y, pr.x, pr.y) < 0.5 + 0.35)
+                            .map(|pl| pl.id);
+                        if let Some(hid) = hit_pid {
+                            let (hdef, hdodge) = self.player(hid).map(|p| (p.def, p.dodge)).unwrap_or((0.0, 0.0));
+                            let res = calc_damage(pr.atk, hdef, pr.mult, pr.crit, hdodge, &mut self.rng);
+                            if !res.dodged {
+                                if let Some(p2) = self.player_mut(hid) {
+                                    p2.hp -= res.dmg;
+                                }
+                                self.ev(SimEvent::Damage { src: pr.owner, dst: hid, amount: res.dmg as u32, crit: res.crit, kind: 4 });
+                                self.note_player_hit(hid, pr.owner, 0);
+                                if self.player(hid).map(|p2| p2.hp <= 0.0).unwrap_or(false) {
+                                    self.kill_player(hid, pr.owner);
+                                }
+                            }
+                            dead = true;
+                        }
                     }
                 }
             }
@@ -2447,6 +2529,7 @@ impl WorldSim {
                     mm.slowed -= DT;
                 }
                 mm.special_cd -= DT;
+                mm.atk_cd -= DT;
             }
         }
     }
@@ -2489,6 +2572,7 @@ impl WorldSim {
                     p.hp -= res.dmg;
                 }
                 self.ev(SimEvent::Damage { src: mid, dst: target, amount: res.dmg as u32, crit: res.crit, kind: 0 });
+                self.note_player_hit(target, 0, mid);
                 if md.special == SpecialKind::Drain {
                     let heal = res.dmg * 0.4;
                     if let Some(mm) = self.monster_mut(mid) {
@@ -2579,6 +2663,7 @@ impl WorldSim {
                             p2.hp -= res.dmg;
                         }
                         self.ev(SimEvent::Damage { src: mid, dst: target, amount: res.dmg as u32, crit: res.crit, kind: 6 });
+                        self.note_player_hit(target, 0, mid);
                         if self.player(target).map(|p2| p2.hp <= 0.0).unwrap_or(false) {
                             self.kill_player(target, mid);
                         }
@@ -2606,6 +2691,7 @@ impl WorldSim {
                             p2.hp -= res.dmg;
                         }
                         self.ev(SimEvent::Damage { src: mid, dst: pid2, amount: res.dmg as u32, crit: res.crit, kind: 7 });
+                        self.note_player_hit(pid2, 0, mid);
                         if self.player(pid2).map(|p| p.hp <= 0.0).unwrap_or(false) {
                             self.kill_player(pid2, mid);
                         }
@@ -2628,6 +2714,7 @@ impl WorldSim {
                             p2.hp -= res.dmg;
                         }
                         self.ev(SimEvent::Damage { src: mid, dst: pid2, amount: res.dmg as u32, crit: res.crit, kind: 8 });
+                        self.note_player_hit(pid2, 0, mid);
                         if self.player(pid2).map(|p| p.hp <= 0.0).unwrap_or(false) {
                             self.kill_player(pid2, mid);
                         }
@@ -3376,6 +3463,198 @@ mod tests {
         let p = sim.player(bid).unwrap();
         assert!(p.inv.is_empty(), "the bot kept its inventory");
         assert!(p.eq.iter().all(|e| e.is_none()), "the bot kept its gear");
+    }
+
+    // ---- aggro + retaliation ------------------------------------------------
+
+    /// a monster the player hits answers back: the hit aggros it (target =
+    /// attacker) and — with atk_cd actually decaying — it keeps swinging
+    #[test]
+    fn monster_fights_back_when_attacked() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+        }
+        let mid = sim.spawn_monster(0, "slime", lx + 1.2, ly, 0.0);
+        // one swing lands — the monster aggros its attacker
+        let mut op = sim.player(pid).cloned().unwrap();
+        sim.hit_monster(&mut op, mid, 1.0, 0.0, 0.0, 0, 1);
+        assert_eq!(sim.monster(mid).unwrap().target, pid, "the hit must aggro the monster");
+        // it answers: 4 s of sim time — more than one volley (atk_cd ~1.16)
+        let hp0 = sim.player(pid).unwrap().hp;
+        for _ in 0..120 {
+            sim.step();
+        }
+        let hp1 = sim.player(pid).unwrap().hp;
+        assert!(hp1 < hp0, "the aggroed monster must attack back: {} -> {}", hp0, hp1);
+    }
+
+    /// no swing needed: a player who walks into aggro range gets attacked on
+    /// sight — the monster aggros and swings first
+    #[test]
+    fn monster_initiates_attack_in_aggro_range() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+        }
+        let mid = sim.spawn_monster(0, "slime", lx + 3.0, ly, 0.0); // aggro 5 > 3.0
+        for _ in 0..120 {
+            sim.step();
+        }
+        assert_eq!(sim.monster(mid).unwrap().target, pid, "the monster must aggro on sight");
+        assert!(
+            sim.player(pid).unwrap().hp < sim.player(pid).unwrap().maxhp,
+            "the aggroed monster must attack first"
+        );
+    }
+
+    /// an AI player that gets hit fights its attacker back — and the red-bar
+    /// state rides p.target
+    #[test]
+    fn attacked_bot_fights_its_attacker_back() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+        }
+        let bid = sim.spawn_player("foebot".into(), 0, 1, 0, None);
+        let brain = crate::sim_bot::BotBrain::new(0, &mut sim.rng);
+        {
+            let p = sim.player_mut(bid).unwrap();
+            p.x = lx + 1.5;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+            p.bot = Some(brain);
+        }
+        // the player swings at the bot
+        let mut op = sim.player(pid).cloned().unwrap();
+        sim.hit_player(&mut op, bid, 1.0);
+        assert_eq!(sim.player(bid).unwrap().bot.as_ref().unwrap().foe_pid, pid, "the bot must remember its attacker");
+        // it answers back within a second
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert!(
+            sim.player(pid).unwrap().hp < sim.player(pid).unwrap().maxhp,
+            "the bot must attack its attacker back"
+        );
+        // the red-bar mirror: the fight-foe rides p.target
+        assert_eq!(sim.player(bid).unwrap().target, pid);
+    }
+
+    /// a monster that bites a bot puts itself on the bot's hunt list — the bot
+    /// answers the bite (a level-9 wolf outruns the bot's hunt filter, so the
+    /// bite is the only thing that can put it on the list)
+    #[test]
+    fn bot_fights_back_the_monster_that_hit_it() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+        }
+        let bid = sim.spawn_player("bitebot".into(), 0, 1, 0, None);
+        let brain = crate::sim_bot::BotBrain::new(0, &mut sim.rng);
+        {
+            let p = sim.player_mut(bid).unwrap();
+            p.x = lx + 1.5;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+            p.bot = Some(brain);
+        }
+        // the wolf spawns next to the bot: the bot (1.0 away) is closer than
+        // the real player (1.5 away), so the wolf bites the bot
+        let mid = sim.spawn_monster(0, "wolf", lx + 2.5, ly, 0.0);
+        for _ in 0..60 {
+            sim.step();
+        }
+        let br = sim.player(bid).unwrap().bot.as_ref().unwrap();
+        assert_eq!(br.target, mid, "the bot must answer the monster that bit it");
+        assert_eq!(br.foe_pid, 0, "a monster bite is not a player fight-foe");
+    }
+
+    /// the fight-foe drops when it outruns the leash: the bot goes back to
+    /// business and the bar returns to blue (p.target = 0)
+    #[test]
+    fn bot_drops_a_foe_that_outruns_the_leash() {
+        let (mut sim, pid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        let bid = sim.spawn_player("leashbot".into(), 0, 1, 0, None);
+        let brain = crate::sim_bot::BotBrain::new(0, &mut sim.rng);
+        {
+            let p = sim.player_mut(bid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.bot = Some(brain);
+            p.bot.as_mut().unwrap().foe_pid = pid;
+        }
+        // the foe stands 20 tiles away — past the leash
+        {
+            let p = sim.player_mut(pid).unwrap();
+            p.x = lx + 20.0;
+            p.y = ly;
+        }
+        for _ in 0..5 {
+            sim.step();
+        }
+        let br = sim.player(bid).unwrap().bot.as_ref().unwrap();
+        assert_eq!(br.foe_pid, 0, "a foe past the leash must drop");
+        assert_eq!(sim.player(bid).unwrap().target, 0, "the bar mirror must clear");
+    }
+
+    /// a ranged player's shot hits an AI player standing in the way — and the
+    /// bot answers the shot
+    #[test]
+    fn ranged_shot_hits_a_player_and_the_bot_answers() {
+        let (mut sim, aid) = rider_sim();
+        let (lx, ly) = open_lane(&sim).expect("an open lane somewhere");
+        {
+            let p = sim.player_mut(aid).unwrap();
+            p.x = lx;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+            p.cls = 1; // mage: ranged basic attack
+        }
+        let bid = sim.spawn_player("shotbot".into(), 0, 1, 0, None);
+        let brain = crate::sim_bot::BotBrain::new(0, &mut sim.rng);
+        {
+            let p = sim.player_mut(bid).unwrap();
+            p.x = lx + 4.0;
+            p.y = ly;
+            p.def = 0.0;
+            p.dodge = 0.0;
+            p.bot = Some(brain);
+        }
+        // the mage shoots at the bot
+        let mut op = sim.player(aid).cloned().unwrap();
+        sim.do_attack(&mut op, bid);
+        assert_eq!(sim.projs.len(), 1, "the shot must fly");
+        for _ in 0..30 {
+            sim.step();
+        }
+        let br = sim.player(bid).unwrap().bot.as_ref().unwrap();
+        assert_eq!(br.foe_pid, aid, "the bot must answer the shot");
+        assert!(sim.player(bid).unwrap().hp < sim.player(bid).unwrap().maxhp, "the shot must land");
     }
 
     // ---- party + loot rolls --------------------------------------------------
