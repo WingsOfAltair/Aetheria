@@ -14,7 +14,10 @@ pub enum SimEvent {
     /// A roll window resolved: the winner takes the item (nobody rolling leaves a pile).
     LootDone { id: u32, winner: u32, wname: String, name: String },
     LevelUp { id: u32, level: u32 },
-    Chat { from: u32, text: String },
+    /// A chat line. `chan` = one of the lf_net CHAT_* constants; `target` is only
+    /// set on CHAT_PRIVATE (the receiver's character name or account name).
+    /// The channel rides the low byte of `c`, the target in s2.
+    Chat { from: u32, text: String, chan: u8, target: String },
     System { text: String },
     Gm { text: String },
     QuestProg { id: u32, key: String, n: u32 },
@@ -144,7 +147,13 @@ impl SimEvent {
                 s2 = name.clone();
             }
             SimEvent::LevelUp { id, level } => { code = EV_LEVELUP; a = *id; b = *level; }
-            SimEvent::Chat { from, text } => { code = EV_CHAT; a = *from; s1 = text.clone(); }
+            SimEvent::Chat { from, text, chan, target } => {
+                code = EV_CHAT;
+                a = *from;
+                c = *chan as u32;
+                s1 = text.clone();
+                s2 = target.clone();
+            }
             SimEvent::System { text } => { code = EV_SYSTEM; s1 = text.clone(); }
             SimEvent::Gm { text } => { code = EV_GM; s1 = text.clone(); }
             SimEvent::QuestProg { id, key, n } => { code = EV_QUESTPROG; a = *id; b = *n; s1 = key.clone(); }
@@ -283,7 +292,7 @@ impl SimEvent {
             EV_LOOTOPEN => SimEvent::LootOpen { id: a, party: x.to_bits(), name: s1, slot: (c >> 8) as u8, rarity: c & 0xFF, x: f32::from_bits(bb), y },
             EV_LOOTDONE => SimEvent::LootDone { id: a, winner: bb, wname: s1, name: s2 },
             EV_LEVELUP => SimEvent::LevelUp { id: a, level: bb },
-            EV_CHAT => SimEvent::Chat { from: a, text: s1 },
+            EV_CHAT => SimEvent::Chat { from: a, text: s1, chan: (c & 0xFF) as u8, target: s2 },
             EV_SYSTEM => SimEvent::System { text: s1 },
             EV_GM => SimEvent::Gm { text: s1 },
             EV_QUESTPROG => SimEvent::QuestProg { id: a, key: s1, n: bb },
@@ -337,6 +346,19 @@ mod tests {
         match SimEvent::decode(&out) {
             Some(SimEvent::System { text }) => assert_eq!(text, "hello"),
             other => panic!("decode rejected an 86-byte payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_event_round_trip() {
+        let mut out = Vec::new();
+        SimEvent::Chat { from: 7, text: "hey".into(), chan: 4, target: "bob".into() }
+            .encode(&mut out);
+        match SimEvent::decode(&out) {
+            Some(SimEvent::Chat { from, text, chan, target }) => {
+                assert_eq!((from, text.as_str(), chan, target.as_str()), (7, "hey", 4, "bob"));
+            }
+            other => panic!("Chat decode: {other:?}"),
         }
     }
 

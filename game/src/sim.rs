@@ -81,7 +81,10 @@ pub enum Action {
     PartyInvRes(u32, u8), // invitee answers an invite: inviter, ok
     PartyKick(u32), // leader drops a member from the party: pid
     LootRoll(u32, u8), // roll id + rule (0 NEED 1 GREED 2 OFFSPEC 3 PASS)
-    Chat(String),
+    /// chat: (channel, private target, text). Channel = one of the lf_net
+    /// CHAT_* constants; `target` only matters for CHAT_PRIVATE (the receiver's
+    /// character name or account name — the server routes/stores the PM).
+    Chat(u8, String, String),
     GmSpawn(u8, String, u8, u8, u16), // mode, name, cls(255 rand), style(255 rand), level(0 rand)
     GmKick(u32),
     GmTeleport(i32, i32),
@@ -1185,7 +1188,7 @@ impl WorldSim {
             Action::PartyInvRes(inviter, ok) => self.do_party_inv_res(i, inviter, ok),
             Action::PartyKick(pid) => self.do_party_kick(i, pid),
             Action::LootRoll(id, rule) => self.do_loot_roll(i, id, rule),
-            Action::Chat(t) => self.do_chat(i, t),
+            Action::Chat(chan, target, t) => self.do_chat(i, chan, target, t),
             Action::GmSpawn(mode, name, cls, style, level) => {
                 let gm = self.players[i].gm;
                 if gm {
@@ -1251,7 +1254,7 @@ impl WorldSim {
         }
     }
 
-    fn do_chat(&mut self, i: usize, t: String) {
+    fn do_chat(&mut self, i: usize, chan: u8, target: String, t: String) {
         let (cd, pid) = {
             let p = &self.players[i];
             (p.chat_cd, p.id)
@@ -1263,8 +1266,14 @@ impl WorldSim {
         if t.trim().is_empty() {
             return;
         }
+        let chan = chan.min(lf_net::CHAT_PRIVATE);
+        // a private message needs a target; the server routes by char name or account
+        if chan == lf_net::CHAT_PRIVATE && target.trim().is_empty() {
+            self.ev(SimEvent::System { text: "Pick a private chat target.".into() });
+            return;
+        }
         self.players[i].chat_cd = 0.5;
-        self.ev(SimEvent::Chat { from: pid, text: t });
+        self.ev(SimEvent::Chat { from: pid, text: t, chan, target });
     }
 
     /// mount / dismount: `id` 0 = on foot, 1.. = lf_rpg::MOUNTS table
@@ -1326,15 +1335,14 @@ impl WorldSim {
     /// M_PARTY_INVITE — the inviter offers the target a spot. The invite lands
     /// on the inviter's anchor's list (a solo inviter is its own anchor; party
     /// id == anchor pid keeps the wire simple); the invitee answers with
-    /// M_PARTY_INV_RES.
+    /// M_PARTY_INV_RES. Distance doesn't matter — the map does: both players
+    /// have to stand in the same zone.
     fn do_party_invite(&mut self, i: usize, pid: u32) {
         let a = self.players[i].id;
         let (an, bn) = match (self.player(a), self.player(pid)) {
-            (Some(a), Some(b)) if a.zone == b.zone && dist(a.x, a.y, b.x, b.y) < 7.0 => {
-                (a.name.clone(), b.name.clone())
-            }
+            (Some(a), Some(b)) if a.zone == b.zone => (a.name.clone(), b.name.clone()),
             _ => {
-                self.ev(SimEvent::System { text: "That player is too far away.".into() });
+                self.ev(SimEvent::System { text: "That player is not in your zone.".into() });
                 return;
             }
         };
@@ -3421,6 +3429,32 @@ mod tests {
         sim.do_party_res(0, b, 1);
         assert_eq!(sim.player(b).unwrap().party, a);
         assert_eq!(sim.player(a).unwrap().party, a);
+    }
+
+    /// distance doesn't matter for party invites — the map does: a target far
+    /// away in the same zone still gets the invite, a target in another zone
+    /// is refused
+    #[test]
+    fn party_invite_ignores_distance_but_needs_the_same_map() {
+        let (mut sim, a, b) = party_sim();
+        // same zone, across the map: the invite still lands
+        {
+            let pb = sim.player_mut(b).unwrap();
+            pb.x += 400.0;
+        }
+        sim.do_party_invite(0, b);
+        assert_eq!(sim.player(a).unwrap().invites, vec![b], "the far-away invite lands");
+        // a different zone: refused, nobody is invited
+        let (mut sim2, a2, b2) = party_sim();
+        {
+            let pb = sim2.player_mut(b2).unwrap();
+            pb.zone += 1;
+        }
+        sim2.do_party_invite(0, b2);
+        assert!(
+            sim2.player(a2).unwrap().invites.is_empty(),
+            "the other-zone invite never lands"
+        );
     }
 
     #[test]

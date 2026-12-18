@@ -14,7 +14,7 @@ use lf_world::{
 use lf_rpg::{abilities, xp_to_next, BUILDS, RECIPES, SHOP_STOCK, QUESTS, can_craft, monster, mount_def};
 use lf_rpg::Recipe;
 
-use super::client::{Client, CItem, CPlayer, Scene, TILE, rarity_color, OpenRoll, CPartyRow};
+use super::client::{ChatLine, CFriend, CBlock, Client, CItem, CPlayer, Scene, TILE, rarity_color, OpenRoll, CPartyRow};
 
 // ---------------------------------------------------------------------------
 // Per-frame input snapshot (targets fill this; ASCII letters/digits pass through)
@@ -207,12 +207,38 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
             let msg = c.chat_buf.clone();
             c.chat_buf.clear();
             if !msg.is_empty() {
-                c.send_chat(&msg);
+                let target = c.chat_target.clone();
+                c.send_chat_msg(c.chat_chan, &target, &msg);
             }
             c.panel = 0;
         }
         if inp.edge(K_ESCAPE) {
             c.chat_buf.clear();
+            c.panel = 0;
+        }
+        return;
+    }
+    // friends panel (panel 12, friends view): the add-friend field owns the
+    // keyboard — typed characters go to social_buf, ENTER sends the name
+    // (M_FRIEND_ADD_NAME), Escape closes the panel
+    if c.panel == 12 && c.social_view == 0 {
+        for ch in &inp.chars {
+            if ch.is_ascii_graphic() && c.social_buf.len() < 25 {
+                c.social_buf.push(*ch);
+            }
+        }
+        if inp.backspace {
+            c.social_buf.pop();
+        }
+        if inp.edge(13) {
+            let name = c.social_buf.trim().to_string();
+            c.social_buf.clear();
+            if !name.is_empty() {
+                c.send_friend_add_name(&name);
+            }
+        }
+        if inp.edge(K_ESCAPE) {
+            c.social_buf.clear();
             c.panel = 0;
         }
         return;
@@ -369,6 +395,9 @@ fn handle_input(c: &mut Client, inp: &Inp, _vw: i32, _vh: i32, ts: &TState) {
         c.panel = if c.panel == 9 { 0 } else { 9 };
     } else if inp.edge(112) {
         c.panel = if c.panel == 11 { 0 } else { 11 };
+    } else if inp.edge(111) {
+        // O: friends / blocks panel (the touch FRIENDS button mirrors this)
+        c.panel = if c.panel == 12 { 0 } else { 12 };
     } else if inp.edge(K_F9) {
         if is_gm(c) {
             c.panel = if c.panel == 8 { 0 } else { 8 };
@@ -472,6 +501,8 @@ const BTN_RIDE: (i32, i32, i32) = (850, 372, 27);
 const BTN_RUN: (i32, i32, i32) = (776, 440, 27);
 const BTN_LOOT: (i32, i32, i32) = (776, 372, 27);
 const BTN_PARTY: (i32, i32, i32) = (926, 372, 27);
+// friends/blocks panel toggle (World scene only): the touch path for O
+const BTN_FRNDS: (i32, i32, i32) = (776, 304, 27);
 // options-menu entry (World scene only): the touch path for Escape — phones
 // have no keyboard, so OPT opens/closes the menu (Escape is keyboard-only)
 const BTN_OPT: (i32, i32, i32) = (926, 440, 27);
@@ -708,6 +739,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             if c.panel == 11 { rgba(230, 190, 80, 255) } else if party_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
         );
         d.textc(BTN_PARTY.0, BTN_PARTY.1 - 4, "PARTY", 1, rgba(230, 232, 250, 255));
+        // FRIENDS: the friends/blocks panel toggle (the touch path for O)
+        let frnds_hot = inp.touches.iter().any(|t| in_circ(t.x, t.y, BTN_FRNDS.0, BTN_FRNDS.1, BTN_FRNDS.2));
+        d.circle(BTN_FRNDS.0, BTN_FRNDS.1, BTN_FRNDS.2 as f32, rgba(20, 22, 36, if frnds_hot { 235 } else { 200 }));
+        d.ring(
+            BTN_FRNDS.0, BTN_FRNDS.1, BTN_FRNDS.2 as f32, 2,
+            // gold while the social panel is open (the button is the panel's toggle)
+            if c.panel == 12 { rgba(230, 190, 80, 255) } else if frnds_hot { rgba(160, 165, 220, 255) } else { rgba(110, 115, 160, 255) },
+        );
+        d.textc(BTN_FRNDS.0, BTN_FRNDS.1 - 4, "FRIENDS", 1, rgba(230, 232, 250, 255));
     }
 
     // ---- button actions ----
@@ -719,14 +759,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             // the options menu covers the panel cycle: MENU closes it
             c.options_menu = false;
         } else {
-            // cycle panels: inv -> quest -> craft -> shop -> chat -> close
+            // cycle panels: inv -> quest -> craft -> shop -> chat -> friends -> close
             c.panel = match c.panel {
                 0 => 1,
                 1 => 2,
                 2 => 3,
                 3 => 6,
                 6 => 4,
-                4 => 0,
+                4 => 12,
+                12 => 0,
                 _ => 0,
             };
             if c.panel == 4 {
@@ -758,6 +799,10 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
         // PARTY toggles the party panel — the touch path for P
         c.panel = if c.panel == 11 { 0 } else { 11 };
     }
+    if c.scene == Scene::World && tap_hit_c(inp, BTN_FRNDS.0, BTN_FRNDS.1, BTN_FRNDS.2) {
+        // FRIENDS toggles the friends/blocks panel — the touch path for O
+        c.panel = if c.panel == 12 { 0 } else { 12 };
+    }
 
     // ---- virtual keyboard (name / chat entry) ----
     // open triggers: ABC button, tapping the creation name field, tapping the
@@ -773,7 +818,12 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             c.kb_open = true;
         }
     }
-    if c.panel == 4 && tap_hit(inp, 282, 376, 324, 22) {
+    if c.panel == 4 && tap_hit(inp, vw / 2 - 208, vh / 2 + 106, 336, 22) {
+        c.kb_open = true;
+    }
+    // the friends panel's add-friend field (the box sits 44 px below the top
+    // of the 372-tall centred panel)
+    if c.panel == 12 && c.social_view == 0 && tap_hit(inp, vw / 2 - 188, vh / 2 - 142, 300, 22) {
         c.kb_open = true;
     }
     if c.kb_open {
@@ -813,8 +863,15 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
             let w: i32 = row.iter().map(|(_, w)| *w + 3).sum::<i32>() - 3;
             let mut x = kx + (kw - w) / 2;
             for (label, wkey) in row.iter() {
-                // SEND replaces OK while the chat panel owns the keyboard
-                let ok: &str = if *label == "OK" && c.panel == 4 { "SEND" } else { *label };
+                // SEND replaces OK while the chat panel owns the keyboard, ADD
+                // while the friends panel's add-friend field is up
+                let ok: &str = if *label == "OK" && c.panel == 4 {
+                    "SEND"
+                } else if *label == "OK" && c.panel == 12 {
+                    "ADD"
+                } else {
+                    *label
+                };
                 if tap_hit(inp, x, y, *wkey, 30) {
                     if *label == "DEL" {
                         kb_back(c);
@@ -823,9 +880,18 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
                     } else if *label == "OK" {
                         if c.panel == 4 {
                             let msg = c.chat_buf.clone();
-                            c.send_chat(&msg);
+                            let target = c.chat_target.clone();
+                            c.send_chat_msg(c.chat_chan, &target, &msg);
                             c.chat_buf.clear();
                             c.panel = 0;
+                        } else if c.panel == 12 {
+                            // friend add: send the typed name — the panel stays
+                            // open so the refreshed list shows the new friend
+                            let name = c.social_buf.trim().to_string();
+                            c.social_buf.clear();
+                            if !name.is_empty() {
+                                c.send_friend_add_name(&name);
+                            }
                         }
                         c.kb_open = false;
                     } else if *label == "CAPS" {
@@ -858,10 +924,11 @@ fn touch_widgets(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) 
     }
 }
 
-/// Keyboard char -> the scene's text field (creation name / chat buffer / title
-/// name). Mirrors handle_input's entry filters (the title name takes '-' or
-/// alphanumerics, the login username likewise plus '_'), so the keyboard's own
-/// keys can't slip an invalid char into a validated field.
+/// Keyboard char -> the scene's text field (creation name / chat buffer /
+/// title name / the friends panel's add-friend field). Mirrors handle_input's
+/// entry filters (the title name takes '-' or alphanumerics, the login
+/// username likewise plus '_'), so the keyboard's own keys can't slip an
+/// invalid char into a validated field.
 fn kb_push(c: &mut Client, ch: char) {
     match c.scene {
         // The 25-char cap lives inside the arm: a guarded arm used to fall
@@ -887,7 +954,13 @@ fn kb_push(c: &mut Client, ch: char) {
             _ => { if c.account_confirm.len() < 32 { c.account_confirm.push(ch); } }
         },
         _ => {
-            if c.chat_buf.len() < 80 {
+            // the world scene's text fields: the friends panel's add-friend
+            // entry while it's open, the chat buffer otherwise
+            if c.panel == 12 {
+                if c.social_buf.len() < 25 {
+                    c.social_buf.push(ch);
+                }
+            } else if c.chat_buf.len() < 80 {
                 c.chat_buf.push(ch);
             }
         }
@@ -914,7 +987,11 @@ fn kb_back(c: &mut Client) {
             }
         },
         _ => {
-            c.chat_buf.pop();
+            if c.panel == 12 {
+                c.social_buf.pop();
+            } else {
+                c.chat_buf.pop();
+            }
         }
     };
 }
@@ -964,7 +1041,7 @@ fn title(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         "loading characters ..."
     };
     d.textc(vw / 2, vh / 3 + 28, st, 1, rgba(255, 200, 90, 255));
-    d.textc(vw / 2, vh - 44, "I=inv  Q=quests  C=craft  H=shop  T=chat  G=gm  F9=editor  R=potion  L=loot  1/2/3=skills", 1, rgba(120, 120, 150, 255));
+    d.textc(vw / 2, vh - 44, "I=inv  Q=quests  C=craft  H=shop  T=chat  O=friends  G=gm  F9=editor  R=potion  L=loot  1/2/3=skills", 1, rgba(120, 120, 150, 255));
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,10 +1937,10 @@ fn hud(c: &Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
 
     // chat (bottom-left, above bars)
     let cy0 = vh - 74 - c.chat_lines.len() as i32 * 11;
-    for (i, (col, s)) in c.chat_lines.iter().enumerate().skip(c.chat_lines.len().saturating_sub(9)) {
+    for (i, l) in c.chat_lines.iter().enumerate().skip(c.chat_lines.len().saturating_sub(9)) {
         let a = (140 + 115 * (i as u32 + 1) / c.chat_lines.len().max(1) as u32).min(255);
-        let c2 = (col & 0x00FF_FFFF) | a << 24;
-        d.text(12, cy0 + i as i32 * 11, s, 1, c2);
+        let c2 = (l.col & 0x00FF_FFFF) | a << 24;
+        d.text(12, cy0 + i as i32 * 11, &l.text, 1, c2);
     }
 
     // boss bar (top center)
@@ -1904,6 +1981,7 @@ fn panel(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         9 => panel_build(c, inp, vw, vh, d),
         10 => panel_loot(c, inp, vw, vh, d),
         11 => panel_party(c, inp, vw, vh, d),
+        12 => panel_social(c, inp, vw, vh, d),
         4 => panel_chat(c, inp, vw, vh, d),
         _ => {}
     }
@@ -2287,7 +2365,7 @@ fn panel_party(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
         }
     }
     // nearby players: invite the solo ones, ask to join the partied ones
-    // (same zone; the server range-checks distance)
+    // (same zone — distance doesn't matter; the server checks the map)
     let nearby: Vec<CPlayer> = c.players.iter().filter(|p| p.zone == c.zone && p.id != c.me && p.party != my_party).cloned().collect();
     if !nearby.is_empty() {
         d.text(x + 12, yy, "nearby", 1, rgba(150, 155, 185, 255));
@@ -2486,20 +2564,190 @@ fn panel_build(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
 }
 
 // ---- chat (panel 4) ---------------------------------------------------------------
-fn panel_chat(c: &mut Client, _inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
-    let w = 420;
-    let h = 220;
+fn panel_chat(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 440;
+    let h = 280;
     let x = vw / 2 - w / 2;
     let y = vh / 2 - h / 2;
     panel_bg(d, x, y, w, h, "chat  (Enter to send, Esc to close)");
-    let start = c.chat_lines.len().saturating_sub(10);
-    for (i, (col, s)) in c.chat_lines.iter().enumerate().skip(start) {
-        d.text(x + 12, y + 30 + (i - start) as i32 * 12, s, 1, *col);
+
+    // channel tabs: the selected channel is what SEND / ENTER sends on
+    let tabs = ["GENERAL", "PARTY", "GLOBAL", "FRIENDS", "PRIVATE"];
+    let chan_of = [0u8, 1, 2, 3, 4];
+    for (i, t) in tabs.iter().enumerate() {
+        let bx = x + 12 + i as i32 * 84;
+        let sel = c.chat_chan == chan_of[i];
+        let hot = inp.mouse_x >= bx && inp.mouse_x < bx + 80 && inp.mouse_y >= y + 22 && inp.mouse_y < y + 42;
+        d.rect(bx, y + 22, 80, 20, if sel { rgba(64, 68, 110, 255) } else { rgba(30, 32, 52, 255) });
+        d.recto(bx, y + 22, 80, 20, 1, if sel || hot { rgba(160, 170, 255, 255) } else { rgba(95, 100, 145, 255) });
+        d.textc(bx + 40, y + 28, t, 1, rgba(230, 232, 250, 255));
+        if tap_hit(inp, bx, y + 22, 80, 20) {
+            c.chat_chan = chan_of[i];
+        }
     }
-    d.rect(x + 12, y + h - 34, w - 96, 22, rgba(24, 26, 44, 255));
-    d.recto(x + 12, y + h - 34, w - 96, 22, 1, rgba(110, 116, 165, 255));
+
+    // messages: the selected channel's lines + system lines (chan 255 shows on
+    // every tab)
+    let rows: Vec<&ChatLine> = c.chat_lines.iter().filter(|l| l.chan == c.chat_chan || l.chan == 255).collect();
+    let start = rows.len().saturating_sub(13);
+    for (i, l) in rows.iter().enumerate().skip(start) {
+        d.text(x + 12, y + 48 + (i - start) as i32 * 12, &l.text, 1, l.col);
+    }
+
+    // private target picker (PRIVATE tab only): online friends' characters and
+    // other online players — tap a name to aim the private message at them
+    if c.chat_chan == lf_net::CHAT_PRIVATE {
+        let to_label = if c.chat_target.is_empty() {
+            "message to: (pick a target)".to_string()
+        } else {
+            format!("message to: {}", c.chat_target)
+        };
+        d.text(x + 12, y + 206, &to_label, 1, rgba(150, 150, 180, 255));
+        let mut targets: Vec<String> = Vec::new();
+        for f in c.friends.iter().filter(|f| f.online && !f.char_name.is_empty()) {
+            if targets.len() >= 5 {
+                break;
+            }
+            if !targets.contains(&f.char_name) {
+                targets.push(f.char_name.clone());
+            }
+        }
+        for p in c.players.iter().filter(|p| !p.bot && p.id != c.me) {
+            if targets.len() >= 5 {
+                break;
+            }
+            if !targets.contains(&p.name) {
+                targets.push(p.name.clone());
+            }
+        }
+        for (i, t) in targets.iter().take(5).enumerate() {
+            let bx = x + 12 + i as i32 * 80;
+            let sel = c.chat_target == *t;
+            d.rect(bx, y + 222, 76, 16, if sel { rgba(64, 68, 110, 255) } else { rgba(30, 32, 52, 255) });
+            d.recto(bx, y + 222, 76, 16, 1, if sel { rgba(160, 170, 255, 255) } else { rgba(95, 100, 145, 255) });
+            let nm: String = t.chars().take(10).collect();
+            d.textc(bx + 38, y + 226, &nm, 1, rgba(230, 232, 250, 255));
+            if tap_hit(inp, bx, y + 222, 76, 16) {
+                c.chat_target = t.clone();
+            }
+        }
+        if targets.is_empty() {
+            d.text(x + 12, y + 226, "nobody online to message — add friends (O)", 1, rgba(130, 132, 155, 255));
+        }
+    }
+
+    // input + SEND
+    d.rect(x + 12, y + h - 34, w - 104, 22, rgba(24, 26, 44, 255));
+    d.recto(x + 12, y + h - 34, w - 104, 22, 1, rgba(110, 116, 165, 255));
     d.text(x + 16, y + h - 31, &c.chat_buf, 1, rgba(235, 238, 255, 255));
-    let _ = vw;
+    if btn(c, inp, x + w - 88, y + h - 34, 76, 22, "SEND", d) {
+        let msg = c.chat_buf.clone();
+        c.chat_buf.clear();
+        if !msg.is_empty() {
+            let target = c.chat_target.clone();
+            c.send_chat_msg(c.chat_chan, &target, &msg);
+        }
+    }
+}
+
+// ---- friends / blocks (panel 12) ------------------------------------------------
+fn panel_social(c: &mut Client, inp: &Inp, vw: i32, vh: i32, d: &mut DrawList) {
+    let w = 400;
+    let h = 372;
+    let x = vw / 2 - w / 2;
+    let y = vh / 2 - h / 2;
+    panel_bg(d, x, y, w, h, &format!("friends  (O to close)  [{}]", c.friends.len()));
+    // header toggle: friends list <-> block list
+    if btn(c, inp, x + w - 118, y + 5, 106, 18, &format!("BLOCKS ({})", c.blocks.len()), d) {
+        c.social_view = 1 - c.social_view;
+    }
+    let mut yy = y + 30;
+    if c.social_view == 0 {
+        // friends: CHAT opens a private message, PARTY invites, DEL removes
+        d.text(x + 12, yy, &format!("friends ({})", c.friends.len()), 1, rgba(200, 205, 235, 255));
+        yy += 18;
+        // add a friend by typing their character name — online or offline,
+        // any distance: ENTER or ADD sends it, and the server resolves the
+        // character's owning account (handle_input feeds social_buf)
+        d.rect(x + 12, yy - 4, w - 100, 22, rgba(24, 26, 44, 255));
+        d.recto(x + 12, yy - 4, w - 100, 22, 1, rgba(110, 116, 165, 255));
+        if c.social_buf.is_empty() {
+            d.text(x + 16, yy - 1, "type a character name...", 1, rgba(120, 124, 155, 255));
+        } else {
+            d.text(x + 16, yy - 1, &c.social_buf, 1, rgba(235, 238, 255, 255));
+        }
+        if btn(c, inp, x + w - 84, yy - 4, 72, 22, "ADD", d) {
+            let name = c.social_buf.trim().to_string();
+            c.social_buf.clear();
+            if !name.is_empty() {
+                c.send_friend_add_name(&name);
+            }
+        }
+        yy += 26;
+        let rows: Vec<CFriend> = c.friends.iter().take(8).cloned().collect();
+        for f in rows {
+            let label = if f.online && !f.char_name.is_empty() {
+                format!("{} ({})", f.char_name, f.account)
+            } else {
+                format!("{} (offline)", f.account)
+            };
+            let label: String = label.chars().take(18).collect();
+            d.text(x + 12, yy, &label, 1, if f.online { rgba(235, 235, 245, 255) } else { rgba(150, 150, 175, 255) });
+            if btn(c, inp, x + w - 192, yy - 4, 58, 18, "CHAT", d) {
+                // online friends aim at their character; offline ones at the
+                // account — the server stores the PM and delivers it on login
+                c.chat_target = if f.online && !f.char_name.is_empty() { f.char_name.clone() } else { f.account.clone() };
+                c.chat_chan = lf_net::CHAT_PRIVATE;
+                c.panel = 4;
+            }
+            if btn(c, inp, x + w - 132, yy - 4, 58, 18, "PARTY", d) {
+                // invite the friend's character when they're on right now
+                let pid = c.players.iter().find(|p| !p.bot && p.name == f.char_name).map(|p| p.id);
+                if let Some(pid) = pid {
+                    c.send_party_invite(pid);
+                }
+            }
+            if btn(c, inp, x + w - 72, yy - 4, 58, 18, "DEL", d) {
+                c.send_friend_del(&f.account);
+            }
+            yy += 20;
+        }
+        // online players: add to friends / block
+        yy += 6;
+        d.text(x + 12, yy, "online", 1, rgba(200, 205, 235, 255));
+        yy += 18;
+        let online: Vec<(u32, String)> =
+            c.players.iter().filter(|p| !p.bot && p.id != c.me).take(4).map(|p| (p.id, p.name.clone())).collect();
+        for (pid, name) in online {
+            d.text(x + 12, yy, &name, 1, rgba(235, 235, 245, 255));
+            if btn(c, inp, x + w - 132, yy - 4, 58, 18, "ADD", d) {
+                c.send_friend_add(pid);
+            }
+            if btn(c, inp, x + w - 72, yy - 4, 58, 18, "BLOCK", d) {
+                c.send_block_add(pid);
+            }
+            yy += 20;
+        }
+    } else {
+        // blocks: unblock to restore chat + party invites + private messages
+        d.text(x + 12, yy, &format!("blocks ({})", c.blocks.len()), 1, rgba(200, 205, 235, 255));
+        yy += 18;
+        let rows: Vec<CBlock> = c.blocks.iter().take(10).cloned().collect();
+        for b in rows {
+            let label = if !b.char_name.is_empty() {
+                format!("{} ({})", b.char_name, b.account)
+            } else {
+                b.account.clone()
+            };
+            let label: String = label.chars().take(18).collect();
+            d.text(x + 12, yy, &label, 1, rgba(235, 235, 245, 255));
+            if btn(c, inp, x + w - 132, yy - 4, 58, 18, "UNBLOCK", d) {
+                c.send_block_del(&b.account);
+            }
+            yy += 20;
+        }
+    }
+    d.text(x + 12, y + h - 14, "type a name to add a friend · CHAT messages · PARTY invites", 1, rgba(130, 132, 155, 255));
 }
 
 // ---- level editor (panel 8, GM only) ---------------------------------------------
@@ -2837,6 +3085,22 @@ mod kb_tests {
         kb_push(&mut c, '_');
         kb_push(&mut c, '-');
         assert_eq!(c.account_name, "b_-");
+    }
+
+    /// While the friends panel is open the keyboard feeds the add-friend
+    /// field; otherwise it feeds the chat buffer.
+    #[test]
+    fn world_keys_route_to_the_open_text_field() {
+        let mut c = Client::default();
+        c.scene = Scene::World;
+        c.panel = 12;
+        kb_push(&mut c, 'a');
+        assert_eq!(c.social_buf, "a", "the friends panel owns the keyboard");
+        kb_back(&mut c);
+        assert_eq!(c.social_buf, "");
+        c.panel = 4;
+        kb_push(&mut c, 'b');
+        assert_eq!(c.chat_buf, "b", "the chat panel keeps the chat buffer");
     }
 }
 
@@ -3340,5 +3604,160 @@ mod options_menu_tests {
         assert!(c.options_menu, "the OPT touch button opens the options menu");
         frame_touch(&mut c, BTN_OPT.0, BTN_OPT.1);
         assert!(!c.options_menu, "tapping OPT again closes it");
+    }
+
+    // -- friends/blocks panel (O / the FRIENDS button) ------------------------------
+
+    /// One finger DOWN at (x, y) in a 960x600 viewport (mouse parked there too,
+    /// exactly one panel button fires); everything else untouched.
+    fn tap_down(c: &mut Client, x: i32, y: i32) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: x,
+            mouse_y: y,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: vec![Touch { id: 0, x, y, down: true }],
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    /// The matching finger UP: tap_hit fires on the release contact.
+    fn tap_up(c: &mut Client, x: i32, y: i32) {
+        let inp = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: x,
+            mouse_y: y,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: vec![Touch { id: 0, x, y, down: false }],
+        };
+        let mut d = DrawList::default();
+        draw_frame(c, &inp, 960, 600, &mut d);
+    }
+
+    fn tap(c: &mut Client, x: i32, y: i32) {
+        tap_down(c, x, y);
+        tap_up(c, x, y);
+    }
+
+    /// O opens the friends/blocks panel; O again closes it.
+    #[test]
+    fn o_toggles_the_social_panel() {
+        let mut c = world();
+        let base = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: 0,
+            mouse_y: 0,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: Vec::new(),
+            backspace: false,
+            touches: Vec::new(),
+        };
+        let mut d = DrawList::default();
+        draw_frame(&mut c, &base, 960, 600, &mut d);
+        let mut i = Inp { edges: { let mut e = [false; 256]; e[111] = true; e }, ..base };
+        draw_frame(&mut c, &i, 960, 600, &mut d);
+        assert_eq!(c.panel, 12, "O opens the friends/blocks panel");
+    }
+
+    /// FRIENDS (776,304) is the touch path for O: tap toggles the panel.
+    #[test]
+    fn friends_button_toggles_the_social_panel() {
+        let mut c = world();
+        tap(&mut c, BTN_FRNDS.0, BTN_FRNDS.1);
+        assert_eq!(c.panel, 12, "the FRIENDS touch button opens the panel");
+        tap(&mut c, BTN_FRNDS.0, BTN_FRNDS.1);
+        assert_eq!(c.panel, 0, "tapping FRIENDS again closes it");
+    }
+
+    /// The header BLOCKS button flips the social view between friends and blocks.
+    #[test]
+    fn social_header_button_flips_the_view() {
+        let mut c = world();
+        c.panel = 12;
+        // BLOCKS button: panel 12 is 400x372 centred; the button sits at the
+        // header's right edge (x + w - 118, y + 5, 106x18)
+        let bx = 960 / 2 - 200 + 400 - 118 + 40;
+        let by = 600 / 2 - 186 + 14;
+        tap(&mut c, bx, by);
+        assert_eq!(c.social_view, 1, "BLOCKS shows the block list");
+        tap(&mut c, bx, by);
+        assert_eq!(c.social_view, 0, "tapping it again returns to friends");
+    }
+
+    /// CHAT on a friend row opens the chat panel on PRIVATE aimed at them —
+    /// online friends aim at their character name.
+    #[test]
+    fn social_chat_button_opens_a_private_message() {
+        let mut c = world();
+        c.panel = 12;
+        c.friends.push(CFriend { account: "bob".into(), online: true, char_name: "bobby".into() });
+        // first friend row: yy starts at y+30, header +18, input row +26,
+        // button at yy-4
+        let bx = 960 / 2 - 200 + 400 - 192 + 29;
+        let by = 600 / 2 - 186 + 30 + 18 + 26 - 4 + 9;
+        tap(&mut c, bx, by);
+        assert_eq!(c.chat_chan, lf_net::CHAT_PRIVATE);
+        assert_eq!(c.chat_target, "bobby");
+        assert_eq!(c.panel, 4, "CHAT opens the chat panel");
+    }
+
+    /// The friends view owns a text entry: typed characters fill the
+    /// add-friend field, ENTER sends M_FRIEND_ADD_NAME with the name, Escape
+    /// closes the panel.
+    #[test]
+    fn social_panel_adds_a_friend_by_typed_name() {
+        let mut c = world();
+        c.panel = 12;
+        let mut d = DrawList::default();
+        // typing fills the field
+        let i1 = Inp {
+            keys: [false; 256],
+            keys_prev: [false; 256],
+            edges: [false; 256],
+            mouse_x: 0,
+            mouse_y: 0,
+            lmb: false,
+            rmb: false,
+            lmb_edge: false,
+            rmb_edge: false,
+            chars: vec!['b', 'o', 'b'],
+            backspace: false,
+            touches: Vec::new(),
+        };
+        draw_frame(&mut c, &i1, 960, 600, &mut d);
+        assert_eq!(c.social_buf, "bob", "the friends view owns the text entry");
+        // ENTER sends the typed name as M_FRIEND_ADD_NAME
+        let i2 = Inp { edges: { let mut e = [false; 256]; e[13] = true; e }, chars: Vec::new(), ..i1 };
+        draw_frame(&mut c, &i2, 960, 600, &mut d);
+        assert_eq!(c.social_buf, "", "ENTER clears the field");
+        let f = sent(&c);
+        assert!(
+            f.iter().any(|(id, p)| *id == lf_net::M_FRIEND_ADD_NAME && p.starts_with(b"bob")),
+            "ENTER must send M_FRIEND_ADD_NAME with the name, got {f:?}"
+        );
+        // Escape closes the panel
+        let i3 = Inp { edges: { let mut e = [false; 256]; e[K_ESCAPE as usize] = true; e }, chars: Vec::new(), ..i2 };
+        draw_frame(&mut c, &i3, 960, 600, &mut d);
+        assert_eq!(c.panel, 0, "Escape closes the friends panel");
     }
 }

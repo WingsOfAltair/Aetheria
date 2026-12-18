@@ -267,7 +267,7 @@ fn bot_tick_one(sim: &mut WorldSim, idx: usize, mut brain: BotBrain) {
     if brain.chat_t <= 0.0 {
         brain.chat_t = 25.0 + sim.rng.f32() * 60.0;
         let line = CHAT_LINES[(brain.chat_n as usize + sim.rng.range(0, 3) as usize) % CHAT_LINES.len()].to_string();
-        sim.add_action(pid, Action::Chat(line));
+        sim.add_action(pid, Action::Chat(0, String::new(), line));
         brain.chat_n += 1;
     }
 

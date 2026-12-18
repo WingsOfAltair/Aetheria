@@ -205,6 +205,19 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS char_quests(
         world TEXT, name TEXT, key TEXT, status INTEGER, count INTEGER,
         PRIMARY KEY(world, name, key))",
+    "CREATE TABLE IF NOT EXISTS friends(
+        owner TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+        created INTEGER,
+        PRIMARY KEY(owner, name))",
+    "CREATE TABLE IF NOT EXISTS blocks(
+        owner TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+        created INTEGER,
+        PRIMARY KEY(owner, name))",
+    "CREATE TABLE IF NOT EXISTS pms(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_acc TEXT NOT NULL COLLATE NOCASE, from_acc TEXT NOT NULL,
+        from_name TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER,
+        read INTEGER DEFAULT 0)",
 ];
 
 /// Escape a string for embedding into a SQL literal (query() has no params).
@@ -454,6 +467,84 @@ impl SaveSystem {
         Some(r.get(0).as_str())
     }
 
+    // ----- friends / blocks / private messages ------------------------------
+
+    /// friend/block names for an account (empty = no list yet)
+    pub fn list_friends(&self, owner: &str) -> Vec<String> {
+        social_list(&self.db, "friends", owner)
+    }
+
+    pub fn list_blocks(&self, owner: &str) -> Vec<String> {
+        social_list(&self.db, "blocks", owner)
+    }
+
+    pub fn add_friend(&self, owner: &str, name: &str) {
+        social_insert(&self.db, "friends", owner, name);
+    }
+
+    pub fn remove_friend(&self, owner: &str, name: &str) {
+        social_delete(&self.db, "friends", owner, name);
+    }
+
+    pub fn add_block(&self, owner: &str, name: &str) {
+        social_insert(&self.db, "blocks", owner, name);
+    }
+
+    pub fn remove_block(&self, owner: &str, name: &str) {
+        social_delete(&self.db, "blocks", owner, name);
+    }
+
+    /// store a private message — delivered to the receiver on their next login
+    pub fn add_pm(&self, to: &str, from_acc: &str, from_name: &str, body: &str) {
+        let ok = self.db.exec(
+            "INSERT INTO pms(to_acc,from_acc,from_name,body,ts,read) VALUES(?,?,?,?,?,0)",
+            &[
+                Value::Text(to.to_string()),
+                Value::Text(from_acc.to_string()),
+                Value::Text(from_name.to_string()),
+                Value::Text(body.to_string()),
+                Value::Int(now()),
+            ],
+        ).is_ok();
+        if !ok {
+            return;
+        }
+        // keep the newest 200 per receiver
+        let sql = format!("SELECT COUNT(*) FROM pms WHERE to_acc={}", q(to));
+        if let Ok(rows) = self.db.query(&sql) {
+            let n = rows.iter().next().map(|r| r.get(0).as_i64()).unwrap_or(0);
+            if n > 200 {
+                let _ = self.db.exec(
+                    "DELETE FROM pms WHERE to_acc=? AND id NOT IN (SELECT id FROM pms WHERE to_acc=? ORDER BY id DESC LIMIT 200)",
+                    &[Value::Text(to.to_string()), Value::Text(to.to_string())],
+                );
+            }
+        }
+    }
+
+    /// unread PMs for a receiver: (from_acc, from_name, body), oldest first
+    pub fn unread_pms(&self, to: &str) -> Vec<(String, String, String)> {
+        let sql = format!(
+            "SELECT from_acc,from_name,body FROM pms WHERE to_acc={} AND read=0 ORDER BY id",
+            q(to)
+        );
+        let mut out = Vec::new();
+        if let Ok(rows) = self.db.query(&sql) {
+            for r in rows {
+                out.push((r.get(0).as_str(), r.get(1).as_str(), r.get(2).as_str()));
+            }
+        }
+        out
+    }
+
+    /// mark all of a receiver's PMs as read (call after delivering them)
+    pub fn mark_pms_read(&self, to: &str) {
+        let _ = self.db.exec(
+            "UPDATE pms SET read=1 WHERE to_acc=? AND read=0",
+            &[Value::Text(to.to_string())],
+        );
+    }
+
     // ----- accounts ----------------------------------------------------------
 
     /// Look up an account by username (the UNIQUE COLLATE NOCASE constraint
@@ -573,6 +664,35 @@ fn item_from_row(r: &lf_db::Row) -> ItemSave {
     }
 }
 
+fn social_list(db: &Db, table: &str, owner: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT name FROM {} WHERE owner={} ORDER BY name COLLATE NOCASE",
+        table, q(owner)
+    );
+    let mut out = Vec::new();
+    if let Ok(rows) = db.query(&sql) {
+        for r in rows {
+            out.push(r.get(0).as_str());
+        }
+    }
+    out
+}
+
+fn social_insert(db: &Db, table: &str, owner: &str, name: &str) {
+    let _ = db.exec(
+        &format!("INSERT OR IGNORE INTO {}(owner,name,created) VALUES(?,?,?)", table),
+        &[Value::Text(owner.to_string()), Value::Text(name.to_string()), Value::Int(now())],
+    );
+}
+
+fn social_delete(db: &Db, table: &str, owner: &str, name: &str) {
+    // `name` is COLLATE NOCASE, so this also matches the other spelling case
+    let _ = db.exec(
+        &format!("DELETE FROM {} WHERE owner=? AND name=?", table),
+        &[Value::Text(owner.to_string()), Value::Text(name.to_string())],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +741,38 @@ mod tests {
         let names: Vec<String> = s.list_for_owner("hero").unwrap().into_iter().map(|(n, _, _, _)| n).collect();
         assert_eq!(names, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
         assert_eq!(s.list().unwrap().len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn friends_blocks_pms_round_trip() {
+        let path = std::env::temp_dir().join("lf-save-social-test.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_string_lossy().into_owned();
+        let s = SaveSystem::open("w", &p).unwrap();
+        // friends: add (dedup + NOCASE), list, remove
+        s.add_friend("hero", "Bob");
+        s.add_friend("hero", "bob");
+        assert_eq!(s.list_friends("hero"), vec!["Bob".to_string()]);
+        s.add_friend("hero", "Cat");
+        assert_eq!(s.list_friends("hero"), vec!["Bob".to_string(), "Cat".to_string()]);
+        s.remove_friend("hero", "bob"); // NOCASE match on the stored spelling
+        assert_eq!(s.list_friends("hero"), vec!["Cat".to_string()]);
+        // blocks: an independent list — blocking does not un-friend
+        s.add_block("hero", "Cat");
+        assert_eq!(s.list_blocks("hero"), vec!["Cat".to_string()]);
+        assert_eq!(s.list_friends("hero"), vec!["Cat".to_string()]);
+        s.remove_block("hero", "CAT");
+        assert!(s.list_blocks("hero").is_empty());
+        // PMs: store, unread, mark read
+        assert!(s.unread_pms("bob").is_empty());
+        s.add_pm("bob", "hero", "Hero", "hey");
+        s.add_pm("bob", "hero", "Hero", "hey again");
+        let pms = s.unread_pms("bob");
+        assert_eq!(pms.len(), 2);
+        assert_eq!(pms[0], ("hero".to_string(), "Hero".to_string(), "hey".to_string()));
+        s.mark_pms_read("bob");
+        assert!(s.unread_pms("bob").is_empty());
         let _ = std::fs::remove_file(&path);
     }
 }

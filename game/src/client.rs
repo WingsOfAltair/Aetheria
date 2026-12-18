@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use lf_core::rgba;
-use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_INV_RES, M_PARTY_KICK, M_PARTY_LEAVE, M_PARTY_REQ, M_PARTY_RES, M_PARTY_STATE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_LOOT_BAG, M_LOOT_ROLL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+use lf_net::{decode_item, peek_frame, R, W, M_ABILITY, M_AH_BID, M_AH_BUY, M_AH_CANCEL, M_AH_LIST, M_ATTACK, M_BUILD, M_CHAT, M_CRAFT, M_ENT_UPD, M_EVT, M_FULL, M_GM_KICK_BOT, M_GM_SPAWN_BOT, M_GM_TELEPORT, M_HELLO, M_INTERACT, M_ITEM_USE, M_KICK, M_MERCHANT_DELIST, M_MERCHANT_LIST, M_MOVE, M_MOVE_ITEM, M_MOUNT, M_PARTY_INVITE, M_PARTY_INV_RES, M_PARTY_KICK, M_PARTY_LEAVE, M_PARTY_REQ, M_PARTY_RES, M_PARTY_STATE, M_PING, M_QUEST_ABANDON, M_QUEST_ACCEPT, M_SAVE_REQ, M_SHOP_BUY, M_SHOP_SELL, M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ, M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_RESET_LEVEL, M_SAVE_LEVEL, M_RUN, M_LOOT, M_LOOT_BAG, M_LOOT_ROLL, M_CREA_REQ, M_CREA_SEL, M_CREA_DEL, M_CREA_DONE, M_CREA_ERR, M_CREA_LIST, M_EDIT_TILE, M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT, M_FRIEND_ADD, M_FRIEND_ADD_NAME, M_FRIEND_DEL, M_BLOCK_ADD, M_BLOCK_DEL, M_SOCIAL_REQ, M_SOCIAL_STATE,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB};
 use lf_rpg::{Item, MOUNTS};
@@ -113,6 +113,32 @@ pub struct CPartyRow {
 pub struct CPartyNotice {
     pub text: String,
     pub t: f32,
+}
+
+/// One line of the chat feed. `chan` tags the channel the line belongs to (an
+/// lf_net CHAT_* constant); 255 = system/notice lines that show on every tab.
+#[derive(Clone)]
+pub struct ChatLine {
+    pub chan: u8,
+    pub col: u32,
+    pub text: String,
+}
+
+/// One row of the M_SOCIAL_STATE snapshot: a friend of my account. `online`
+/// is set while their character is on, and `char_name` carries their name.
+#[derive(Clone)]
+pub struct CFriend {
+    pub account: String,
+    pub online: bool,
+    pub char_name: String,
+}
+
+/// One row of the M_SOCIAL_STATE block list: a blocked account (+ the online
+/// character name when they happen to be on).
+#[derive(Clone)]
+pub struct CBlock {
+    pub account: String,
+    pub char_name: String,
 }
 
 /// An open loot-roll window: the item being rolled on and its local deadline.
@@ -356,7 +382,7 @@ pub struct Client {
     pub session_user: String,
     pub session_pass: String,
     // UI state
-    pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor 9 build 10 loot
+    pub panel: u8, // 0 none 1 inv 2 quest 3 craft 4 chat 5 gm 6 shop 7 ah 8 editor 9 build 10 loot 11 party 12 social
     pub sel: i32,
     /// in-world options menu (Escape): modal overlay with LOG OUT / EXIT GAME
     pub options_menu: bool,
@@ -364,8 +390,22 @@ pub struct Client {
     /// targets check it after draw_frame: desktop leaves the message loop,
     /// the web glue closes the socket + window
     pub quit: bool,
-    pub chat_lines: Vec<(u32, String)>, // color, text
+    pub chat_lines: Vec<ChatLine>,
     pub chat_buf: String,
+    /// friends-panel text entry: the character name typed to add a friend
+    /// (sent as M_FRIEND_ADD_NAME)
+    pub social_buf: String,
+    /// outgoing chat channel (an lf_net CHAT_* constant): what the chat panel's
+    /// tabs select and what SEND / ENTER sends on
+    pub chat_chan: u8,
+    /// private-message target: a character name (online) or account (offline)
+    pub chat_target: String,
+    /// friends list (M_SOCIAL_STATE)
+    pub friends: Vec<CFriend>,
+    /// block list (M_SOCIAL_STATE)
+    pub blocks: Vec<CBlock>,
+    /// social panel view: 0 = friends, 1 = blocks
+    pub social_view: u8,
     pub fx: Fx,
     pub boss_active: bool,
     pub boss_countdown: f32,
@@ -449,6 +489,12 @@ impl Default for Client {
             quit: false,
             chat_lines: Vec::new(),
             chat_buf: String::new(),
+            social_buf: String::new(),
+            chat_chan: 0,
+            chat_target: String::new(),
+            friends: Vec::new(),
+            blocks: Vec::new(),
+            social_view: 0,
             fx: Fx { parts: Vec::new(), texts: Vec::new(), shake: 0.0, flash: 0.0, flash_c: 0 },
             boss_active: false,
             boss_countdown: 0.0,
@@ -550,6 +596,12 @@ impl Client {
             quit: false,
             chat_lines: Vec::new(),
             chat_buf: String::new(),
+            social_buf: String::new(),
+            chat_chan: 0,
+            chat_target: String::new(),
+            friends: Vec::new(),
+            blocks: Vec::new(),
+            social_view: 0,
             fx: Fx { parts: Vec::new(), texts: Vec::new(), shake: 0.0, flash: 0.0, flash_c: 0 },
             boss_active: false,
             boss_countdown: 0.0,
@@ -908,7 +960,7 @@ impl Client {
                     gm: gm != 0,
                     stats: (0, 0, 0, 0, 0, 0, 0, 0, 0),
                 });
-                self.chat_lines.push((0xFFFF, format!("Character created: {} (level {})", name, level)));
+                self.chat_lines.push(ChatLine { chan: 255, col: 0xFFFF, text: format!("Character created: {} (level {})", name, level) });
             }
             1 => {
                 // Selection list response.
@@ -1119,8 +1171,60 @@ impl Client {
         let cur = self.my().map(|p| p.running).unwrap_or(false);
         self.send_run(if cur { 0 } else { 1 });
     }
-    pub fn send_chat(&mut self, s: &str) {
-        self.send_raw(M_CHAT, s.as_bytes());
+    /// Chat: send one line on a channel. `target` only matters for
+    /// CHAT_PRIVATE (the receiver's character name or account name — the
+    /// server routes it live or stores it as a PM when they're offline).
+    pub fn send_chat_msg(&mut self, chan: u8, target: &str, s: &str) {
+        let mut w = W::new();
+        w.u8(chan.min(lf_net::CHAT_PRIVATE));
+        if chan == lf_net::CHAT_PRIVATE {
+            w.strf(target, 24);
+        }
+        w.bytes(s.as_bytes());
+        self.send_raw(M_CHAT, &w.b);
+    }
+
+    /// Social: add a player to the friend list (target pid).
+    pub fn send_friend_add(&mut self, target: u32) {
+        let mut w = W::new();
+        w.u32(target);
+        self.send_raw(M_FRIEND_ADD, &w.b);
+    }
+
+    /// Social: add a friend by character name — the server resolves the
+    /// character's owning account, so it works online or offline and at any
+    /// distance.
+    pub fn send_friend_add_name(&mut self, name: &str) {
+        let mut w = W::new();
+        w.strf(name, 32);
+        self.send_raw(M_FRIEND_ADD_NAME, &w.b);
+    }
+
+    /// Social: remove one friend (their account name).
+    pub fn send_friend_del(&mut self, account: &str) {
+        let mut w = W::new();
+        w.strf(account, 24);
+        self.send_raw(M_FRIEND_DEL, &w.b);
+    }
+
+    /// Social: block a player's account (target pid) — blocks their chat,
+    /// party invites and private messages in both directions.
+    pub fn send_block_add(&mut self, target: u32) {
+        let mut w = W::new();
+        w.u32(target);
+        self.send_raw(M_BLOCK_ADD, &w.b);
+    }
+
+    /// Social: unblock an account.
+    pub fn send_block_del(&mut self, account: &str) {
+        let mut w = W::new();
+        w.strf(account, 24);
+        self.send_raw(M_BLOCK_DEL, &w.b);
+    }
+
+    /// Social: re-request the friends/blocks snapshot (after a drop, say).
+    pub fn send_social_req(&mut self) {
+        self.send_raw(M_SOCIAL_REQ, &[]);
     }
     pub fn send_quest_accept(&mut self, key: &str) {
         let mut w = W::new();
@@ -1302,7 +1406,27 @@ impl Client {
                 }
             }
             M_PARTY_STATE => self.apply_party_state(p),
+            M_SOCIAL_STATE => self.apply_social_state(p),
             _ => {}
+        }
+    }
+
+    fn apply_social_state(&mut self, p: &[u8]) {
+        let mut r = R::new(p);
+        let nf = r.u16() as usize;
+        self.friends.clear();
+        for _ in 0..nf {
+            let account = r.strf(24);
+            let online = r.u8() != 0;
+            let char_name = r.strf(32);
+            self.friends.push(CFriend { account, online, char_name });
+        }
+        let nb = r.u16() as usize;
+        self.blocks.clear();
+        for _ in 0..nb {
+            let account = r.strf(24);
+            let char_name = r.strf(32);
+            self.blocks.push(CBlock { account, char_name });
         }
     }
 
@@ -1781,10 +1905,26 @@ impl Client {
                     self.chat(rgba(120, 255, 180, 255), &format!("You are now level {level}!"));
                 }
             }
-            E::Chat { from, text } => {
-                let name = self.players.iter().find(|p| p.id == *from).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
-                let color = if *from == self.me { rgba(160, 220, 255, 255) } else { rgba(225, 225, 235, 255) };
-                self.chat(color, &format!("[{name}] {text}"));
+            E::Chat { from, text, chan, target } => {
+                // the sender's name when they're on the server mirror; a stored
+                // PM (from = 0) falls back to its target = the sender's name
+                let name = self
+                    .players
+                    .iter()
+                    .find(|p| p.id == *from)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| if !target.is_empty() { target.clone() } else { "?".into() });
+                let (col, s) = match *chan {
+                    lf_net::CHAT_GENERAL => (
+                        if *from == self.me { rgba(160, 220, 255, 255) } else { rgba(225, 225, 235, 255) },
+                        format!("[{name}] {text}"),
+                    ),
+                    lf_net::CHAT_PARTY => (rgba(120, 220, 140, 255), format!("[PARTY] {name}: {text}")),
+                    lf_net::CHAT_GLOBAL => (rgba(230, 190, 80, 255), format!("[GLOBAL] {name}: {text}")),
+                    lf_net::CHAT_FRIENDS => (rgba(120, 180, 230, 255), format!("[FRIENDS] {name}: {text}")),
+                    _ => (rgba(230, 130, 180, 255), format!("[PM] {name}: {text}")),
+                };
+                self.chat_line(*chan, col, &s);
             }
             E::System { text } => self.chat(rgba(255, 200, 90, 255), text),
             E::Gm { text } => self.chat(rgba(255, 120, 120, 255), &format!("[GM] {text}")),
@@ -1910,7 +2050,13 @@ impl Client {
     }
 
     fn chat(&mut self, color: u32, text: &str) {
-        self.chat_lines.push((color, text.to_string()));
+        self.chat_line(255, color, text);
+    }
+
+    /// Push a chat line tagged to a channel (255 = system/notice, shown on
+    /// every chat-panel tab).
+    pub fn chat_line(&mut self, chan: u8, color: u32, text: &str) {
+        self.chat_lines.push(ChatLine { chan, col: color, text: text.to_string() });
         if self.chat_lines.len() > 50 {
             self.chat_lines.remove(0);
         }
@@ -2520,5 +2666,102 @@ mod tests {
         assert_eq!(c.bags.len(), 1);
         assert_eq!(c.bags[0].id, 50);
         assert_eq!(c.bags[0].items.len(), 1);
+    }
+
+    #[test]
+    fn chat_and_social_senders_carry_their_payloads() {
+        let mut c = Client::default();
+        c.send_chat_msg(0, "", "hello");
+        c.send_chat_msg(4, "bob", "psst");
+        c.send_friend_add(7);
+        c.send_friend_del("bob");
+        c.send_block_add(9);
+        c.send_block_del("cat");
+        let f = frames(&c);
+        assert_eq!(f.len(), 6);
+        // general chat: chan byte + text
+        assert_eq!(f[0].0, M_CHAT);
+        assert_eq!(f[0].1[0], 0);
+        assert_eq!(&f[0].1[1..], b"hello");
+        // private: chan 4, target strf(24), then text
+        assert_eq!(f[1].0, M_CHAT);
+        assert_eq!(f[1].1[0], 4);
+        let mut want = Vec::new();
+        want.extend_from_slice(b"bob");
+        want.resize(24, 0);
+        assert_eq!(&f[1].1[1..25], &want[..]);
+        assert_eq!(&f[1].1[25..], b"psst");
+        // friend add: u32 pid
+        assert_eq!(f[2].0, M_FRIEND_ADD);
+        assert_eq!(&f[2].1[..], &7u32.to_le_bytes()[..]);
+        // friend del: strf(24) account
+        assert_eq!(f[3].0, M_FRIEND_DEL);
+        assert_eq!(&f[3].1[0..3], b"bob");
+        assert_eq!(&f[3].1[3..24], &[0u8; 21]);
+        // block add: u32 pid
+        assert_eq!(f[4].0, M_BLOCK_ADD);
+        assert_eq!(&f[4].1[..], &9u32.to_le_bytes()[..]);
+        // block del: strf(24) account
+        assert_eq!(f[5].0, M_BLOCK_DEL);
+        assert_eq!(&f[5].1[0..3], b"cat");
+    }
+
+    #[test]
+    fn friend_add_name_carries_the_character_name() {
+        let mut c = Client::default();
+        c.send_friend_add_name("bobchar");
+        let f = frames(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, M_FRIEND_ADD_NAME);
+        // strf(32): the name, then zero padding
+        assert_eq!(&f[0].1[0..7], b"bobchar");
+        assert_eq!(&f[0].1[7..32], &[0u8; 25]);
+    }
+
+    #[test]
+    fn social_state_frame_populates_friends_and_blocks() {
+        let mut c = Client::default();
+        let mut w = W::new();
+        w.u16(2);
+        w.strf("bob", 24);
+        w.u8(1);
+        w.strf("bobby", 32);
+        w.strf("cat", 24);
+        w.u8(0);
+        w.strf("", 32);
+        w.u16(1);
+        w.strf("dog", 24);
+        w.strf("", 32);
+        c.apply(M_SOCIAL_STATE, &w.b);
+        assert_eq!(c.friends.len(), 2);
+        assert_eq!(c.friends[0].account, "bob");
+        assert!(c.friends[0].online);
+        assert_eq!(c.friends[0].char_name, "bobby");
+        assert!(!c.friends[1].online);
+        assert_eq!(c.blocks.len(), 1);
+        assert_eq!(c.blocks[0].account, "dog");
+    }
+
+    #[test]
+    fn chat_events_tag_their_channel() {
+        let mut c = Client::default();
+        c.me = 1;
+        c.players.push(CPlayer {
+            id: 2, name: "bob".into(), cls: 0, zone: 0, level: 1, x: 0.0, y: 0.0,
+            hp: 1.0, maxhp: 1.0, mp: 1.0, maxmp: 1.0, gold: 0, xp: 0, facing: 0.0,
+            dead: false, bot: false, gm: false, combo: false, target: 0, max_ench: 0,
+            mount: 0, running: false, anim: 0,
+            ab_cd: [0.0; 3], party: 0,
+        });
+        // general chat shows the sender's name
+        c.apply_event(&SimEvent::Chat { from: 2, text: "hi".into(), chan: 0, target: String::new() });
+        let l = c.chat_lines.last().unwrap();
+        assert_eq!(l.chan, 0);
+        assert!(l.text.contains("[bob] hi"), "{}", l.text);
+        // a stored PM (from = 0) falls back to its target as the sender name
+        c.apply_event(&SimEvent::Chat { from: 0, text: "yo".into(), chan: 4, target: "bob".into() });
+        let l = c.chat_lines.last().unwrap();
+        assert_eq!(l.chan, 4);
+        assert!(l.text.contains("[PM] bob: yo"), "{}", l.text);
     }
 }

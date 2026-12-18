@@ -187,6 +187,7 @@ fn vk_map(vk: u32) -> Option<u32> {
         0x54 => Some(116), // T
         0x59 => Some(121), // Y
         0x50 => Some(112), // P (party panel)
+        0x4F => Some(111), // O (friends/blocks panel)
         0x43 => Some(99), // C (craft panel)
         0x42 => Some(98), // B (build panel)
         0x4C => Some(108), // L (loot sweep)
@@ -595,6 +596,7 @@ mod tests {
     #[test]
     fn hotkey_panel_keys_are_mapped() {
         assert_eq!(vk_map(0x50), Some(112)); // P — party panel
+        assert_eq!(vk_map(0x4F), Some(111)); // O — friends/blocks panel
         assert_eq!(vk_map(0x43), Some(99)); // C — craft panel
         assert_eq!(vk_map(0x42), Some(98)); // B — build panel
         assert_eq!(vk_map(0x4C), Some(108)); // L — loot sweep

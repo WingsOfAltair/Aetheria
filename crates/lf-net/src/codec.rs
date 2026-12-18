@@ -69,6 +69,22 @@ pub const M_PARTY_RES: u16 = 55; // c->s (u32 who, u8 ok: the anchor answers a r
 pub const M_PARTY_INV_RES: u16 = 56; // c->s (u32 inviter, u8 ok: the invitee answers)
 pub const M_LOOT_ROLL: u16 = 57; // c->s (u32 roll id, u8 rule: 0 NEED 1 GREED 2 OFFSPEC 3 PASS)
 pub const M_PARTY_KICK: u16 = 58; // c->s (u32 pid: the leader drops a member from the party)
+pub const M_FRIEND_ADD: u16 = 59; // c->s (u32 target pid: add that player to your friend list)
+pub const M_FRIEND_DEL: u16 = 60; // c->s (strf(24) account: remove one friend)
+pub const M_BLOCK_ADD: u16 = 61; // c->s (u32 target pid: block that player's account)
+pub const M_BLOCK_DEL: u16 = 62; // c->s (strf(24) account: unblock)
+pub const M_SOCIAL_REQ: u16 = 63; // c->s (empty: re-request the social snapshot)
+pub const M_FRIEND_ADD_NAME: u16 = 65; // c->s (strf(32) character name: add that character's owning account to your friend list — online or offline, any distance. 64 = the server's internal M_DISCONNECT)
+
+// ---------------------------------------------------------------------------
+// Chat channels (M_CHAT payload header byte + SimEvent::Chat)
+// ---------------------------------------------------------------------------
+pub const CHAT_GENERAL: u8 = 0; // zone chat: everyone in the sender's zone
+pub const CHAT_PARTY: u8 = 1; // party members
+pub const CHAT_GLOBAL: u8 = 2; // everyone online on the server
+pub const CHAT_FRIENDS: u8 = 3; // all online friends of the sender
+pub const CHAT_PRIVATE: u8 = 4; // one user: live when their character is online,
+// otherwise stored as a PM and delivered on login
 
 // Auth result codes carried in M_AUTH_RESULT (code field, ok=0 failures).
 pub const AUTH_OK: u8 = 0; // signed in
@@ -90,6 +106,9 @@ pub const M_KICK: u16 = 106;
 pub const M_PONG: u16 = 107;
 pub const M_PARTY_STATE: u16 = 108; // s->c (u16 n entries; per player: target, party id,
                                     // invite anchor, members, requests, invites)
+pub const M_SOCIAL_STATE: u16 = 109; // s->c (u16 nfriends; per friend: strf(24) account,
+                                     // u8 online, strf(32) char name; u16 nblocks;
+                                     // per block: strf(24) account, strf(32) char name)
 
 // ---------------------------------------------------------------------------
 // Entity kinds (network)
@@ -175,6 +194,10 @@ impl<'a> R<'a> {
         String::from_utf8_lossy(&s[..end]).into_owned()
     }
     pub fn eof(&self) -> bool { self.p >= self.b.len() }
+    /// everything not consumed yet (the payload tail)
+    pub fn rest(&self) -> &'a [u8] {
+        &self.b[self.p.min(self.b.len())..]
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,8 @@ use lf_net::{
     M_ENCHANT, M_EQUIP, M_TRADE_CANCEL, M_TRADE_CONFIRM, M_TRADE_OFFER, M_TRADE_REQ,
     M_EDIT_CAMP, M_EDIT_NODE, M_EDIT_PORTAL, M_EDIT_TILE, M_RESET_LEVEL, M_SAVE_LEVEL,
     M_LOGIN, M_REGISTER, M_AUTH_RESULT, M_LOGOUT,
+    M_FRIEND_ADD, M_FRIEND_ADD_NAME, M_FRIEND_DEL, M_BLOCK_ADD, M_BLOCK_DEL, M_SOCIAL_REQ, M_SOCIAL_STATE,
+    CHAT_GENERAL, CHAT_PARTY, CHAT_GLOBAL, CHAT_FRIENDS, CHAT_PRIVATE,
     AUTH_OK, AUTH_TAKEN, AUTH_NO_ACCOUNT, AUTH_BAD_PASSWORD, AUTH_PASSWORD_SHORT,
     AUTH_CONFIRM_MISMATCH, AUTH_BAD_NAME, AUTH_NO_DB,
 };
@@ -456,6 +458,10 @@ impl World {
         }
         let ps = self.encode_party_state();
         self.send(slot, &ps);
+        // friends/blocks snapshot + stored private messages (PMs sent while
+        // this character was offline)
+        self.social_state(slot);
+        self.deliver_pms(slot);
     }
 
     fn kick(&mut self, slot: u32, reason: &str) {
@@ -533,6 +539,287 @@ impl World {
         self.crea_list_reply(slot, 0, owner.as_deref());
     }
 
+    // ----- friends / blocks / chat ------------------------------------------
+
+    /// The account behind a player's character ("" = bot, unowned or unknown).
+    fn account_of(&self, pid: u32) -> String {
+        let name = self.sim.player(pid).map(|p| p.name.clone());
+        match (name, &self.saves) {
+            (Some(n), Some(s)) => s.owner_of(&n).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Does `owner`'s block list contain `name` (NOCASE compare)?
+    fn blocks(&self, owner: &str, name: &str) -> bool {
+        !owner.is_empty()
+            && !name.is_empty()
+            && self
+                .saves
+                .as_ref()
+                .map(|s| s.list_blocks(owner).iter().any(|b| b.eq_ignore_ascii_case(name)))
+                .unwrap_or(false)
+    }
+
+    /// The target has the sender blocked? (party invites + join requests —
+    /// the blocked party is always the sender of the message/invite)
+    fn invite_blocked(&self, sender: u32, target: u32) -> bool {
+        let tacc = self.account_of(target);
+        let sacc = self.account_of(sender);
+        self.blocks(&tacc, &sacc)
+    }
+
+    /// A one-slot system notice: a SimEvent::System as an M_EVT frame aimed at
+    /// one slot (block refusals, social feedback) — no broadcast leak.
+    fn system_to(&self, slot: u32, text: &str) {
+        let mut p = Vec::new();
+        SimEvent::System { text: text.to_string() }.encode(&mut p);
+        let mut f = Vec::new();
+        encode_frame(M_EVT, &p, &mut f);
+        self.send(slot, &f);
+    }
+
+    /// M_SOCIAL_STATE — the friends/blocks snapshot for a slot's account:
+    /// friends with their online flag + online character name, and the block
+    /// list with online character names.
+    fn social_state(&self, slot: u32) {
+        let mut w = W::new();
+        let user = self.slot_account.get(&slot).cloned().unwrap_or_default();
+        // account -> online character name (first character found)
+        let mut online: HashMap<String, String> = HashMap::new();
+        if let Some(s) = &self.saves {
+            for p in &self.sim.players {
+                if p.bot.is_some() {
+                    continue;
+                }
+                if let Some(owner) = s.owner_of(&p.name) {
+                    if !owner.is_empty() {
+                        online.entry(owner).or_insert(p.name.clone());
+                    }
+                }
+            }
+        }
+        let friends: Vec<String> = if user.is_empty() {
+            Vec::new()
+        } else {
+            self.saves.as_ref().map(|s| s.list_friends(&user)).unwrap_or_default()
+        };
+        let blocks: Vec<String> = if user.is_empty() {
+            Vec::new()
+        } else {
+            self.saves.as_ref().map(|s| s.list_blocks(&user)).unwrap_or_default()
+        };
+        w.u16(friends.len() as u16);
+        for f in &friends {
+            w.strf(f, 24);
+            w.u8(online.contains_key(f) as u8);
+            w.strf(online.get(f).map(|s| s.as_str()).unwrap_or(""), 32);
+        }
+        w.u16(blocks.len() as u16);
+        for b in &blocks {
+            w.strf(b, 24);
+            w.strf(online.get(b).map(|s| s.as_str()).unwrap_or(""), 32);
+        }
+        let mut f = Vec::new();
+        encode_frame(M_SOCIAL_STATE, &w.b, &mut f);
+        self.send(slot, &f);
+    }
+
+    /// M_FRIEND_ADD — add the target player's account to the sender's friend
+    /// list (u32 target pid). Bots and unowned characters have no account:
+    /// refused; a self-add is refused too.
+    fn friend_add(&self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let target = r.u32();
+        let tacc = self.account_of(target);
+        let user = self.slot_account.get(&slot).cloned().unwrap_or_default();
+        if tacc.is_empty() {
+            self.system_to(slot, "that player has no account");
+            return;
+        }
+        if tacc.eq_ignore_ascii_case(&user) {
+            self.system_to(slot, "you can't add yourself");
+            return;
+        }
+        if let Some(s) = &self.saves {
+            s.add_friend(&user, &tacc);
+        }
+        self.social_state(slot);
+    }
+
+    /// M_FRIEND_ADD_NAME — add a friend by typing the character's name
+    /// (strf(32)): the character's owning account joins the sender's friend
+    /// list. Distance and online state don't matter — the account resolves
+    /// from the save database, so an offline character works too. A name
+    /// nobody saved, an unowned legacy character, or your own character are
+    /// each refused with a system notice.
+    fn friend_add_name(&self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let name = r.strf(32).trim().to_string();
+        let user = self.slot_account.get(&slot).cloned().unwrap_or_default();
+        if name.is_empty() {
+            self.system_to(slot, "type a character name");
+            return;
+        }
+        match &self.saves {
+            None => self.system_to(slot, "no such character"),
+            Some(s) => match s.owner_of(&name) {
+                // no saved character by that name at all
+                None => self.system_to(slot, "no such character"),
+                // a saved character nobody owns (legacy row): no account to add
+                Some(tacc) if tacc.is_empty() => self.system_to(slot, "that character has no account"),
+                Some(tacc) => {
+                    if tacc.eq_ignore_ascii_case(&user) {
+                        self.system_to(slot, "you can't add yourself");
+                        return;
+                    }
+                    s.add_friend(&user, &tacc);
+                    self.social_state(slot);
+                }
+            },
+        }
+    }
+
+    /// M_BLOCK_ADD — block the target player's account: their chat, private
+    /// messages and party invites stop reaching you (and yours stop reaching
+    /// them). Bots and unowned characters: refused.
+    fn block_add(&self, slot: u32, p: &[u8]) {
+        let mut r = R::new(p);
+        let target = r.u32();
+        let tacc = self.account_of(target);
+        let user = self.slot_account.get(&slot).cloned().unwrap_or_default();
+        if tacc.is_empty() {
+            self.system_to(slot, "that player has no account");
+            return;
+        }
+        if tacc.eq_ignore_ascii_case(&user) {
+            self.system_to(slot, "you can't block yourself");
+            return;
+        }
+        if let Some(s) = &self.saves {
+            s.add_block(&user, &tacc);
+        }
+        self.social_state(slot);
+    }
+
+    /// Deliver the account's stored private messages: each becomes a direct
+    /// M_EVT Chat event (from = 0, the sender's name rides the target field)
+    /// aimed at this slot — no routing needed, they were written while the
+    /// receiver was offline.
+    fn deliver_pms(&self, slot: u32) {
+        let Some(user) = self.slot_account.get(&slot).cloned() else { return };
+        let pms = match &self.saves {
+            Some(s) => s.unread_pms(&user),
+            None => Vec::new(),
+        };
+        if pms.is_empty() {
+            return;
+        }
+        for (_from_acc, from_name, body) in pms {
+            let ev = SimEvent::Chat { from: 0, text: body, chan: CHAT_PRIVATE, target: from_name };
+            let mut p = Vec::new();
+            ev.encode(&mut p);
+            let mut f = Vec::new();
+            encode_frame(M_EVT, &p, &mut f);
+            self.send(slot, &f);
+        }
+        if let Some(s) = &self.saves {
+            s.mark_pms_read(&user);
+        }
+    }
+
+    /// Route one Chat event to its channel's audience:
+    /// - GENERAL: everyone in the sender's zone
+    /// - PARTY:   the sender's party members
+    /// - GLOBAL:  everyone online
+    /// - FRIENDS: online friends of the sender's account
+    /// - PRIVATE: the target's character (live) — or a stored PM when they're
+    ///   offline (the sender still sees their own line)
+    /// Every channel also checks the receiver side: a receiver who has the
+    /// sender's account blocked does not get the line.
+    fn route_chat(
+        &self,
+        clients: &HashMap<u32, Sender<WMsg>>,
+        from: u32,
+        text: &str,
+        chan: u8,
+        target: &str,
+        f: &[u8],
+    ) {
+        let from_slot = self.sim.player(from).map(|p| p.net_slot).unwrap_or(0);
+        let from_zone = self.sim.player(from).map(|p| p.zone);
+        let from_party = self.sim.player(from).map(|p| p.party).unwrap_or(0);
+        let from_name = self.sim.player(from).map(|p| p.name.clone()).unwrap_or_default();
+        let from_acc = self.account_of(from);
+        let friends: Vec<String> = if chan == CHAT_FRIENDS && !from_acc.is_empty() {
+            self.saves.as_ref().map(|s| s.list_friends(&from_acc)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // private target: their character when they're on right now
+        let online_target = if chan == CHAT_PRIVATE {
+            self.sim.players.iter().find(|p| p.bot.is_none() && p.name == target)
+        } else {
+            None
+        };
+        let pm_slot = online_target.map(|p| p.net_slot);
+        // the target's account (block checks + PM storage)
+        let pm_acc = if chan == CHAT_PRIVATE {
+            match online_target {
+                Some(tp) => self.account_of(tp.id),
+                None => match &self.saves {
+                    // an offline target is a character name (owner) or an account
+                    Some(s) => s.owner_of(target).unwrap_or_else(|| target.to_string()),
+                    None => target.to_string(),
+                },
+            }
+        } else {
+            String::new()
+        };
+        // PM block checks: either side blocked the other -> refused
+        if chan == CHAT_PRIVATE && (self.blocks(&pm_acc, &from_acc) || self.blocks(&from_acc, &pm_acc)) {
+            self.system_to(from_slot, "that player is blocked");
+            return;
+        }
+        for (slot, tx) in clients {
+            let pid = self.client_pid(*slot);
+            if pid == 0 {
+                continue;
+            }
+            let p = self.sim.player(pid).unwrap();
+            let in_channel = match chan {
+                CHAT_GENERAL => *slot == from_slot || from_zone == Some(p.zone),
+                CHAT_PARTY => *slot == from_slot || (from_party != 0 && p.party == from_party),
+                CHAT_GLOBAL => true,
+                CHAT_FRIENDS => {
+                    *slot == from_slot
+                        || (!from_acc.is_empty()
+                            && friends.iter().any(|f2| f2.eq_ignore_ascii_case(&self.account_of(pid))))
+                }
+                CHAT_PRIVATE => *slot == from_slot || *slot == pm_slot.unwrap_or(0),
+                _ => true,
+            };
+            if !in_channel {
+                continue;
+            }
+            // receiver-side block: the receiver has the sender blocked
+            if !from_acc.is_empty() {
+                let recv_acc = self.account_of(pid);
+                if self.blocks(&recv_acc, &from_acc) {
+                    continue;
+                }
+            }
+            let _ = tx.send(WMsg::Frame(f.to_vec()));
+        }
+        // a private message to an offline target: store it as a PM (delivered
+        // on their next join) — the sender already saw their own line above
+        if chan == CHAT_PRIVATE && pm_slot.is_none() {
+            if let Some(s) = &self.saves {
+                s.add_pm(&pm_acc, &from_acc, &from_name, text);
+            }
+        }
+    }
+
     // ----- inbound actions ---------------------------------------------------
     fn handle(&mut self, slot: u32, id: u16, p: &[u8]) {
         if id == M_DISCONNECT {
@@ -583,6 +870,41 @@ impl World {
             }
             return;
         }
+        if id == M_SOCIAL_REQ {
+            // re-request the friends/blocks snapshot
+            self.social_state(slot);
+            return;
+        }
+        if id == M_FRIEND_ADD {
+            self.friend_add(slot, p);
+            return;
+        }
+        if id == M_FRIEND_ADD_NAME {
+            self.friend_add_name(slot, p);
+            return;
+        }
+        if id == M_FRIEND_DEL {
+            let mut r = R::new(p);
+            let account = r.strf(24);
+            if let (Some(s), Some(user)) = (&self.saves, self.slot_account.get(&slot).cloned()) {
+                s.remove_friend(&user, &account);
+            }
+            self.social_state(slot);
+            return;
+        }
+        if id == M_BLOCK_ADD {
+            self.block_add(slot, p);
+            return;
+        }
+        if id == M_BLOCK_DEL {
+            let mut r = R::new(p);
+            let account = r.strf(24);
+            if let (Some(s), Some(user)) = (&self.saves, self.slot_account.get(&slot).cloned()) {
+                s.remove_block(&user, &account);
+            }
+            self.social_state(slot);
+            return;
+        }
         if id == M_PING {
             let mut f = Vec::new();
             encode_frame(107, p, &mut f);
@@ -627,9 +949,25 @@ impl World {
             M_AH_CANCEL => Action::AhCancel(r.u32()),
             M_QUEST_ACCEPT => Action::QuestAccept(r.strf(24)),
             M_QUEST_ABANDON => Action::QuestAbandon(r.strf(24)),
-            M_PARTY_INVITE => Action::PartyInvite(r.u32()),
+            M_PARTY_INVITE => {
+                let target = r.u32();
+                // the target has the sender blocked: the invite never lands
+                if self.invite_blocked(pid, target) {
+                    self.system_to(slot, "that player is blocked");
+                    return;
+                }
+                Action::PartyInvite(target)
+            }
             M_PARTY_LEAVE => Action::PartyLeave,
-            M_PARTY_REQ => Action::PartyReq(r.u32()),
+            M_PARTY_REQ => {
+                let target = r.u32();
+                // the anchor has the requester blocked: the request never lands
+                if self.invite_blocked(pid, target) {
+                    self.system_to(slot, "that player is blocked");
+                    return;
+                }
+                Action::PartyReq(target)
+            }
             M_PARTY_RES => {
                 let who = r.u32();
                 let ok = r.u8();
@@ -646,7 +984,14 @@ impl World {
                 let rule = r.u8();
                 Action::LootRoll(roll_id, rule)
             }
-            M_CHAT => Action::Chat(String::from_utf8_lossy(p).into_owned()),
+            M_CHAT => {
+                // chan byte + (private: target strf(24)) + text
+                let mut cr = R::new(p);
+                let chan = cr.u8();
+                let target = if chan == CHAT_PRIVATE { cr.strf(24) } else { String::new() };
+                let text = String::from_utf8_lossy(cr.rest()).into_owned();
+                Action::Chat(chan, target, text)
+            }
             M_GM_SPAWN_BOT => Action::GmSpawn(r.u8(), r.strf(20), r.u8(), r.u8(), r.u16()),
             M_GM_KICK_BOT => Action::GmKick(r.u32()),
             M_GM_TELEPORT => Action::GmTeleport(r.i32(), r.i32()),
@@ -959,9 +1304,17 @@ impl World {
             ev.encode(&mut p);
             let mut f = Vec::new();
             encode_frame(M_EVT, &p, &mut f);
-            for (slot, tx) in clients {
-                if self.client_pid(*slot) != 0 {
-                    let _ = tx.send(WMsg::Frame(f.clone()));
+            match ev {
+                // chat rides channels: route by channel instead of everyone
+                SimEvent::Chat { from, text, chan, target, .. } => {
+                    self.route_chat(clients, from, &text, chan, &target, &f);
+                }
+                _ => {
+                    for (slot, tx) in clients {
+                        if self.client_pid(*slot) != 0 {
+                            let _ = tx.send(WMsg::Frame(f.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -1399,6 +1752,21 @@ mod tests {
                 }
                 Some((body[1] == 1, body[2]))
             })
+        }
+
+        /// Chat lines in every M_EVT frame since the last drain:
+        /// (from, text, chan, target).
+        fn chats(&mut self) -> Vec<(u32, String, u8, String)> {
+            let mut out = Vec::new();
+            for (id, body) in self.drain() {
+                if id != M_EVT {
+                    continue;
+                }
+                if let Some(SimEvent::Chat { from, text, chan, target }) = SimEvent::decode(&body) {
+                    out.push((from, text, chan, target));
+                }
+            }
+            out
         }
     }
 
@@ -1911,5 +2279,202 @@ mod tests {
         let clients = h.world.clients.clone();
         h.world.tick(&clients);
         assert_eq!(h.world.sim.player(bracket).unwrap().party, 0, "the leader's kick drops the member");
+    }
+
+    /// friends: adding an online player's character replies the social snapshot
+    /// (account, online flag, char name); DEL removes it
+    #[test]
+    fn friend_add_rides_the_social_snapshot() {
+        let mut h = Harness::new("friends");
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        h.drain();
+        // alice adds bob's character (bob's pid) to her friends
+        let bob_pid = h.world.sim.players.iter().find(|p| p.name == "bobchar").unwrap().id;
+        let mut w = W::new();
+        w.u32(bob_pid);
+        h.send(1, M_FRIEND_ADD, w.into_vec());
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_SOCIAL_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("M_FRIEND_ADD must reply with the social snapshot");
+        let mut r = R::new(&p);
+        assert_eq!(r.u16(), 1, "one friend");
+        assert_eq!(r.strf(24), "bob");
+        assert_eq!(r.u8(), 1, "bob is online");
+        assert_eq!(r.strf(32), "bobchar");
+        assert_eq!(r.u16(), 0, "no blocks");
+        // DEL removes: the snapshot comes back empty
+        let mut w = W::new();
+        w.strf("bob", 24);
+        h.send(1, M_FRIEND_DEL, w.into_vec());
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_SOCIAL_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("M_FRIEND_DEL must reply with the social snapshot");
+        let mut r = R::new(&p);
+        assert_eq!(r.u16(), 0, "the friend is gone");
+    }
+
+    /// friends by name: typing a character name adds its owning account —
+    /// online or offline, any distance; re-adds dedupe; self-adds and
+    /// unknown names refuse with a system notice
+    #[test]
+    fn friend_add_name_resolves_the_character_owner() {
+        let mut h = Harness::new("fname");
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        h.drain();
+        // alice adds bob by typing his character name: the account resolves
+        // from the save database — no pid, no distance, no proximity needed
+        let mut w = W::new();
+        w.strf("bobchar", 32);
+        h.send(1, M_FRIEND_ADD_NAME, w.into_vec());
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_SOCIAL_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("M_FRIEND_ADD_NAME must reply with the social snapshot");
+        let mut r = R::new(&p);
+        assert_eq!(r.u16(), 1, "one friend");
+        assert_eq!(r.strf(24), "bob");
+        assert_eq!(r.u8(), 1, "bob is online");
+        assert_eq!(r.strf(32), "bobchar");
+        // the same name again: no duplicate friend row
+        let mut w = W::new();
+        w.strf("bobchar", 32);
+        h.send(1, M_FRIEND_ADD_NAME, w.into_vec());
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_SOCIAL_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("the re-add replies the snapshot too");
+        let mut r = R::new(&p);
+        assert_eq!(r.u16(), 1, "no duplicate friend row");
+        // bob's character leaves the world: the name still resolves (offline)
+        let bob_pid = h.world.sim.players.iter().find(|p| p.name == "bobchar").unwrap().id;
+        h.world.sim.remove_player(bob_pid);
+        let mut w = W::new();
+        w.strf("bobchar", 32);
+        h.send(1, M_FRIEND_ADD_NAME, w.into_vec());
+        let mut found: Option<Vec<u8>> = None;
+        for (id, p) in h.drain() {
+            if id == M_SOCIAL_STATE {
+                found = Some(p);
+            }
+        }
+        let p = found.expect("the offline add replies the snapshot too");
+        let mut r = R::new(&p);
+        assert_eq!(r.u16(), 1, "still one friend");
+        assert_eq!(r.strf(24), "bob");
+        assert_eq!(r.u8(), 0, "bob shows offline now");
+        // refusals: your own character, and a name nobody saved
+        let mut w = W::new();
+        w.strf("alicechar", 32);
+        h.send(1, M_FRIEND_ADD_NAME, w.into_vec());
+        let mut w = W::new();
+        w.strf("nobody", 32);
+        h.send(1, M_FRIEND_ADD_NAME, w.into_vec());
+        let refusals = h
+            .drain()
+            .into_iter()
+            .filter(|(id, body)| *id == M_EVT && matches!(SimEvent::decode(body), Some(SimEvent::System { .. })))
+            .count();
+        assert_eq!(refusals, 2, "self-add + unknown name each refuse once");
+    }
+
+    /// private messages: a live PM to an online character routes to them; a PM
+    /// to an offline target is stored and delivered on their next join
+    #[test]
+    fn private_messages_route_live_and_store_offline() {
+        let mut h = Harness::new("pms");
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        h.drain();
+        // alice PMs bob's account while bob is offline -> stored as a PM
+        let mut w = W::new();
+        w.u8(CHAT_PRIVATE);
+        w.strf("bob", 24);
+        w.bytes(b"hey bob");
+        h.send(1, M_CHAT, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        // alice sees her own line; the PM is stored for bob
+        let chats = h.chats();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].2, CHAT_PRIVATE);
+        assert_eq!(chats[0].3, "bob"); // the PM's target rides the event
+        let pms = h.world.saves.as_ref().unwrap().unread_pms("bob");
+        assert_eq!(pms.len(), 1);
+        assert_eq!(pms[0].2, "hey bob");
+        // bob joins: the PM rides his join as a chat event
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        let chats = h.chats();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].1, "hey bob");
+        assert_eq!(chats[0].3, "alicechar"); // the sender's name
+        assert!(
+            h.world.saves.as_ref().unwrap().unread_pms("bob").is_empty(),
+            "delivered PMs are marked read"
+        );
+    }
+
+    /// blocks cut communication: a blocked sender's global chat doesn't reach
+    /// the blocker, and the blocked sender's party invites are refused
+    #[test]
+    fn blocks_cut_chat_and_party_invites() {
+        let mut h = Harness::new("blocks");
+        h.send(1, M_REGISTER, auth_payload("alice", "s3cret!"));
+        h.send(1, M_CREA_REQ, crea_payload("alicechar"));
+        h.send(2, M_REGISTER, auth_payload("bob", "hunter!"));
+        h.send(2, M_CREA_REQ, crea_payload("bobchar"));
+        h.drain();
+        // bob blocks alice
+        let alice_pid = h.world.sim.players.iter().find(|p| p.name == "alicechar").unwrap().id;
+        let mut w = W::new();
+        w.u32(alice_pid);
+        h.send(2, M_BLOCK_ADD, w.into_vec());
+        h.drain();
+        // alice chats globally: bob has her blocked -> he gets nothing, alice
+        // still sees her own line
+        let mut w = W::new();
+        w.u8(CHAT_GLOBAL);
+        w.bytes(b"hi bob");
+        h.send(1, M_CHAT, w.into_vec());
+        let clients = h.world.clients.clone();
+        h.world.tick(&clients);
+        let chats = h.chats();
+        assert_eq!(chats.len(), 1, "only alice's own line survives the block");
+        // alice invites bob: bob has alice blocked -> the invite never lands
+        let bob_pid = h.world.sim.players.iter().find(|p| p.name == "bobchar").unwrap().id;
+        let mut w = W::new();
+        w.u32(bob_pid);
+        h.send(1, M_PARTY_INVITE, w.into_vec());
+        assert!(
+            h.world.sim.player(alice_pid).unwrap().invites.is_empty(),
+            "the blocked invite never lands"
+        );
+        assert!(
+            h.drain()
+                .into_iter()
+                .any(|(id, body)| id == M_EVT
+                    && matches!(SimEvent::decode(&body), Some(SimEvent::System { .. }))),
+            "alice gets the block refusal notice"
+        );
     }
 }
